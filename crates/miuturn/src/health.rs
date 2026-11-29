@@ -281,6 +281,7 @@ pub async fn create_admin_routes(
     // Public routes (no ACL check)
     let public_routes = Router::new()
         .route("/health", get(health_proxy_handler))
+        .route("/turn_test", get(turn_test_handler))
         .route("/api/v1/turn-credentials", post(turn_credentials_handler))
         .route("/api/v1/iceservers", get(ice_servers_handler));
 
@@ -331,6 +332,12 @@ pub async fn create_admin_routes(
 
 async fn root_handler() -> Redirect {
     Redirect::to("/console")
+}
+
+/// Browser WebRTC compatibility test page (relay loopback via DataChannel).
+/// Public: purely client-side; no server state exposed.
+async fn turn_test_handler() -> Html<String> {
+    Html(include_str!("../static/turn_test.html").to_string())
 }
 
 async fn console_handler(

@@ -550,6 +550,50 @@ docker logs "$NAME" 2>&1 | grep "persist:"
 
 - `CONFIG`: Path to config file (default: `miuturn.toml`)
 
+## 兼容性测试与代码覆盖度
+
+三层兼容性验证，全部可本地复现：
+
+**1. 浏览器 WebRTC 回环**（内嵌于服务端，任何部署实例自带）
+
+```
+http://<server>:<http-port>/turn_test?u=<user>&p=<pass>&autostart=1
+```
+
+双 `RTCPeerConnection` 强制策略回环，覆盖场景矩阵：`host↔host` 直连、
+`srflx↔srflx`（服务端 STUN 反射）、`relay↔relay`（UDP/TCP/TLS TURN）。
+每个场景断言选中路径类型、统计候选池（host/srflx/relay 数量）、20 条
+DataChannel echo 校验 + getStats RTT，输出 JSON 报告（`复制` 按钮可取）。
+自动化钩子：`window.runTurnTest()` 返回 Promise，结果写入
+`window.__turnTestResult`。
+
+**2. rustrtc**（Rust 客户端，`cargo test` 内含）
+
+`tests/rustrtc_turn_test.rs`：rustrtc PeerConnection 以 relay 策略经 miuturn
+建联 + DataChannel 数据一致性。
+
+**3. Go 协议栈 e2e**（`tests/pion_e2e/e2e.go`，手写 STUN/TURN 深层覆盖）
+
+覆盖 UDP/TCP Allocate、Send/ChannelData 双通道、权限、Refresh、
+重连 ReAllocate、并发与长寿压测（`MIUTURN_STRESS=1`）：
+
+```bash
+cd crates/miuturn/tests/pion_e2e && go run e2e.go
+# 或指向已运行实例：
+MIUTURN_UDP_ADDR=127.0.0.1:3478 MIUTURN_TCP_ADDR=127.0.0.1:3478 \
+MIUTURN_REALM=test-realm MIUTURN_USER=admin MIUTURN_PASS=password go run e2e.go
+```
+
+**代码覆盖度**（`cargo llvm-cov`，需 nightly llvm-tools）：
+
+```bash
+scripts/coverage.sh            # 全部：内部套件 + 外部驱动
+scripts/coverage.sh internal   # cargo test 覆盖率（含 rustrtc 集成测试）
+scripts/coverage.sh external   # 插桩服务端，跑 Go e2e + turn_cli + HTTP，量化场景覆盖
+```
+
+报告输出至 `target/coverage/`（html/index.html）。
+
 ## License
 
 MIT License - Powered by [miuda.ai](https://miuda.ai)

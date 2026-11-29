@@ -50,4 +50,7 @@ fn main() {
     println!("cargo:rustc-env=MIUTURN_BUILD_GIT={git_hash}");
 
     println!("cargo:rerun-if-changed=build.rs");
+    // Static pages are embedded via include_str!; track them so HTML edits
+    // actually trigger a rebuild.
+    println!("cargo:rerun-if-changed=static");
 }

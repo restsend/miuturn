@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>miuturn WebRTC 兼容性测试</title>
+<style>
+  :root { --ok:#16a34a; --bad:#dc2626; --warn:#d97706; --bg:#0f172a; --card:#1e293b; --fg:#e2e8f0; --dim:#94a3b8; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+         background: var(--bg); color: var(--fg); margin: 0; padding: 24px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .sub { color: var(--dim); font-size: 13px; margin-bottom: 20px; }
+  .card { background: var(--card); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  label { display: inline-block; font-size: 13px; color: var(--dim); margin: 6px 8px 2px 0; }
+  input[type=text], input[type=password], input[type=number] {
+    background: #0b1220; color: var(--fg); border: 1px solid #334155; border-radius: 6px;
+    padding: 7px 10px; font-size: 13px; width: 240px; }
+  input#host { width: 260px; }
+  .chk { margin-right: 14px; font-size: 13px; }
+  button { background: #2563eb; color: #fff; border: 0; border-radius: 6px;
+           padding: 9px 22px; font-size: 14px; cursor: pointer; margin-top: 12px; }
+  button:disabled { background: #475569; cursor: not-allowed; }
+  button.copy { background: #475569; padding: 5px 12px; font-size: 12px; margin: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; }
+  th, td { border-bottom: 1px solid #334155; padding: 7px 10px; text-align: left; }
+  th { color: var(--dim); font-weight: 500; }
+  .ok  { color: var(--ok); font-weight: 600; }
+  .bad { color: var(--bad); font-weight: 600; }
+  .warn{ color: var(--warn); }
+  .verdict { font-size: 16px; font-weight: 700; margin-top: 10px; }
+  #log { background: #0b1220; border: 1px solid #334155; border-radius: 6px;
+         font: 12px/1.6 ui-monospace, Menlo, monospace; height: 220px;
+         overflow-y: auto; padding: 10px; white-space: pre-wrap; }
+  #report { width: 100%; height: 180px; background: #0b1220; color: var(--dim);
+            border: 1px solid #334155; border-radius: 6px;
+            font: 12px ui-monospace, Menlo, monospace; }
+  .hint { color: var(--dim); font-size: 12px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>miuturn WebRTC 兼容性测试</h1>
+<div class="sub">双 RTCPeerConnection 强制 relay 回环：DataChannel 双向 echo + getStats 验证中继路径（candidate-type=relay）。凭据仅保留在当前页面内存中。</div>
+
+<div class="card">
+  <div>
+    <label>TURN 地址 (host:port)</label><input type="text" id="host" placeholder="自动取当前页面域名">
+    <label>用户名</label><input type="text" id="user" placeholder="username">
+    <label>密码</label><input type="password" id="pass" placeholder="password">
+    <label>消息数</label><input type="number" id="msgcount" value="20" min="1" max="500" style="width:80px">
+  </div>
+  <div style="margin-top:8px">
+    <label class="chk"><input type="checkbox" id="t-host" checked> host 直连</label>
+    <label class="chk"><input type="checkbox" id="t-srflx" checked> srflx 反射 (stun)</label>
+    <label class="chk"><input type="checkbox" id="t-udp" checked> relay-UDP</label>
+    <label class="chk"><input type="checkbox" id="t-tcp"> relay-TCP</label>
+    <label class="chk"><input type="checkbox" id="t-tls"> relay-TLS (turns:, 端口)</label>
+    <input type="number" id="tlsport" value="5349" style="width:80px" title="turns 端口">
+  </div>
+  <button id="run">开始测试</button>
+  <div class="hint">提示：TLS 场景要求服务端开启 turns 且证书被本机信任；失败可忽略该项。支持 URL 参数 <code>?host=&u=&p=&autostart=1</code>。
+    注意：部分内嵌/受限浏览器（无 mDNS、无 TCP-TURN）中 host↔host 与 relay-TCP 会失败，属环境限制，请以真实 Chrome/Safari 结果为准；服务端各路径由 rustrtc/pion e2e 覆盖。</div>
+</div>
+
+<div class="card">
+  <div class="verdict" id="verdict">待测试</div>
+  <div id="results"></div>
+</div>
+
+<div class="card">
+  <b style="font-size:13px">事件日志</b>
+  <div id="log"></div>
+</div>
+
+<div class="card">
+  <b style="font-size:13px">测试报告 JSON</b>
+  <button class="copy" id="copy">复制</button>
+  <textarea id="report" readonly></textarea>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const log = (msg, cls) => {
+  const el = $("log");
+  el.textContent += `[${new Date().toLocaleTimeString()}] ${msg}\n`;
+  el.scrollTop = el.scrollHeight;
+};
+
+// ---------------------------------------------------------------- scenarios
+function buildIceServers(cfg, transports) {
+  const out = [];
+  for (const t of transports) {
+    if (t === "stun") out.push({ urls: `stun:${cfg.host}` });
+    else if (t === "tls")
+      out.push({ urls: `turns:${cfg.host.split(":")[0]}:${cfg.tlsPort}?transport=tcp`,
+                 username: cfg.user, credential: cfg.pass });
+    else out.push({ urls: `turn:${cfg.host}?transport=${t}`,
+                    username: cfg.user, credential: cfg.pass });
+  }
+  return out;
+}
+
+function newPc(iceServers, policy) {
+  return new RTCPeerConnection({
+    iceServers, iceTransportPolicy: policy,
+  });
+}
+
+function waitIceState(pc, states, timeoutMs, label) {
+  return new Promise((resolve, reject) => {
+    if (states.includes(pc.iceConnectionState)) return resolve(pc.iceConnectionState);
+    const t = setTimeout(() => {
+      pc.removeEventListener("iceconnectionstatechange", on);
+      reject(new Error(`${label}: ICE 状态超时，最后状态 ${pc.iceConnectionState}`));
+    }, timeoutMs);
+    const on = () => {
+      log(`${label} ICE: ${pc.iceConnectionState}`);
+      if (states.includes(pc.iceConnectionState)) {
+        clearTimeout(t); pc.removeEventListener("iceconnectionstatechange", on);
+        resolve(pc.iceConnectionState);
+      } else if (pc.iceConnectionState === "failed") {
+        clearTimeout(t); pc.removeEventListener("iceconnectionstatechange", on);
+        reject(new Error(`${label}: ICE failed`));
+      }
+    };
+    pc.addEventListener("iceconnectionstatechange", on);
+  });
+}
+
+async function signal(a, b) {
+  const cand = { a: [], b: [] };
+  a.onicecandidate = e => { if (e.candidate) cand.a.push(e.candidate); };
+  b.onicecandidate = e => { if (e.candidate) cand.b.push(e.candidate); };
+  const gather = pc => new Promise(res => {
+    if (pc.iceGatheringState === "complete") return res();
+    const t = setTimeout(res, 5000); // relay-only gathers fast; don't hang on trickles
+    pc.addEventListener("icegatheringstatechange", () => {
+      if (pc.iceGatheringState === "complete") { clearTimeout(t); res(); }
+    });
+  });
+  const offer = await a.createOffer();
+  await a.setLocalDescription(offer);
+  await b.setRemoteDescription(offer);
+  const answer = await b.createAnswer();
+  await b.setLocalDescription(answer);
+  await a.setRemoteDescription(answer);
+  await Promise.all([gather(a), gather(b)]);
+  for (const c of cand.a) await b.addIceCandidate(c).catch(e => log("addIceCandidate(B): " + e.message));
+  for (const c of cand.b) await a.addIceCandidate(c).catch(e => log("addIceCandidate(A): " + e.message));
+}
+
+async function relayEcho(dc, count) {
+  const rtts = [];
+  let ok = 0;
+  if (dc.readyState !== "open") {
+    await new Promise(res => { dc.onopen = res; });
+  }
+  for (let i = 0; i < count; i++) {
+    const payload = `${i}|` + Array.from({length: 256}, () =>
+      String.fromCharCode(33 + Math.floor(Math.random() * 90))).join("");
+    const rtt = await new Promise((resolve, reject) => {
+      const t0 = performance.now();
+      const t = setTimeout(() => reject(new Error(`msg ${i} echo 超时`)), 5000);
+      dc.onmessage = m => {
+        if (m.data === payload) { clearTimeout(t); resolve(performance.now() - t0); }
+        else { clearTimeout(t); reject(new Error(`msg ${i} 内容不一致`)); }
+      };
+      dc.send(payload);
+    });
+    rtts.push(rtt); ok++;
+  }
+  rtts.sort((x, y) => x - y);
+  const pct = p => rtts[Math.min(rtts.length - 1, Math.floor(rtts.length * p))].toFixed(1);
+  return { ok, total: count, rttAvg: (rtts.reduce((s, r) => s + r, 0) / rtts.length).toFixed(1),
+           rttP95: pct(0.95) };
+}
+
+async function pairPath(pc) {
+  const stats = await pc.getStats();
+  const cands = {};
+  let pair = null;
+  stats.forEach(r => {
+    if (r.type === "candidate-pair" &&
+        (r.selected || r.nominated || r.state === "succeeded")) {
+      if (!pair || r.state === "succeeded") pair = r;
+    }
+    if (r.type === "local-candidate" || r.type === "remote-candidate") cands[r.id] = r;
+  });
+  if (!pair) throw new Error("getStats: 未找到 succeeded candidate-pair");
+  const local = cands[pair.localCandidateId], remote = cands[pair.remoteCandidateId];
+  return {
+    localType: local?.candidateType || "?", remoteType: remote?.candidateType || "?",
+    localAddr: local ? `${local.ip || local.address}:${local.port}` : "?",
+    remoteAddr: remote ? `${remote.ip || remote.address}:${remote.port}` : "?",
+    protocol: local?.protocol || pair.protocol || "?",
+    rtt: pair.currentRoundTripTime != null ? (pair.currentRoundTripTime * 1000).toFixed(0) + "ms" : null,
+    bytesSent: pair.bytesSent, bytesReceived: pair.bytesReceived,
+  };
+}
+
+// Candidate pool per side: counts by candidateType + srflx reflexive address.
+async function candidatePool(pc) {
+  const stats = await pc.getStats();
+  const pool = { host: 0, srflx: 0, relay: 0, prflx: 0 };
+  let srflxAddr = null;
+  stats.forEach(r => {
+    if (r.type === "local-candidate") {
+      if (pool[r.candidateType] != null) pool[r.candidateType]++;
+      if (r.candidateType === "srflx")
+        srflxAddr = `${r.ip || r.address}:${r.port} (via ${r.relatedAddress || "?"})`;
+    }
+  });
+  pool.srflxAddr = srflxAddr;
+  return pool;
+}
+
+function poolStr(p) {
+  return `host:${p.host} srflx:${p.srflx} relay:${p.relay}` +
+         (p.srflxAddr ? ` [srflx→${p.srflxAddr}]` : "");
+}
+
+async function runScenario(sc, cfg, count) {
+  const { name, policy, transports, expect } = sc;
+  log(`—— ${name} 开始 ——`);
+  const ice = buildIceServers(cfg, transports);
+  const a = newPc(ice, policy), b = newPc(ice, policy);
+  const t0 = performance.now();
+  const result = { scenario: name, policy, transports };
+  try {
+    // The DataChannel MUST exist before createOffer(): an offer with no
+    // m-line does not start ICE at all (candidates stay "new").
+    let bDc = null;
+    b.ondatachannel = e => {
+      bDc = e.channel;
+      bDc.onmessage = m => bDc.send(m.data); // RTCDataChannel API is send(), not postMessage()
+    };
+    const dc = a.createDataChannel("probe", { ordered: true });
+    const sigP = signal(a, b);
+    await Promise.race([sigP, new Promise((_, rej) =>
+      setTimeout(() => rej(new Error("SDP 交换超时")), 8000))]);
+    await Promise.race([
+      Promise.all([
+        waitIceState(a, ["connected", "completed"], 20000, "A"),
+        waitIceState(b, ["connected", "completed"], 20000, "B"),
+      ]),
+      new Promise((_, rej) => setTimeout(() => rej(new Error("ICE 连接超时(20s)")), 20500)),
+    ]);
+    result.iceState = a.iceConnectionState;
+    result.setupMs = (performance.now() - t0).toFixed(0);
+    const echo = await relayEcho(dc, count);
+    Object.assign(result, echo);
+    const path = await pairPath(a);
+    const pool = { a: await candidatePool(a), b: await candidatePool(b) };
+    result.selectedPath = path;
+    result.candidatePool = pool;
+    // 场景断言：所选路径必须匹配期望的候选类型组合
+    const sel = `${path.localType}↔${path.remoteType}`;
+    result.selected = sel;
+    if (expect && !expect.includes(sel))
+      throw new Error(`路径不符: 选中 ${sel}，期望 ${expect.join(" 或 ")}`);
+    result.pass = echo.ok === count;
+    log(`${name}: PASS  ${sel}(${path.protocol}) rtt=${path.rtt} echo=${echo.ok}/${echo.total} avg=${echo.rttAvg}ms`, "ok");
+    log(`${name} 候选池 A[${poolStr(pool.a)}] B[${poolStr(pool.b)}]`);
+  } catch (err) {
+    result.pass = false;
+    result.error = err.message;
+    log(`${name}: FAIL — ${err.message}`, "bad");
+  } finally {
+    try { a.close(); } catch {} try { b.close(); } catch {}
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------- runner
+async function runTurnTest(overrides = {}) {
+  const cfg = {
+    host: overrides.host || $("host").value.trim() || `${location.hostname || "127.0.0.1"}:3478`,
+    user: overrides.user || $("user").value.trim(),
+    pass: overrides.pass || $("pass").value.trim(),
+    tlsPort: overrides.tlsPort || $("tlsport").value || 5349,
+    count: overrides.count || parseInt($("msgcount").value) || 20,
+    hostDirect: overrides.hostDirect ?? $("t-host").checked,
+    srflx: overrides.srflx ?? $("t-srflx").checked,
+    udp: overrides.udp ?? $("t-udp").checked,
+    tcp: overrides.tcp ?? $("t-tcp").checked,
+    tls: overrides.tls ?? $("t-tls").checked,
+  };
+  $("run").disabled = true;
+  $("log").textContent = "";
+  $("report").value = "";
+  $("verdict").textContent = "测试中…";
+  $("verdict").className = "verdict";
+  $("results").innerHTML = "";
+
+  const report = {
+    tool: "miuturn-turn_test", startedAt: new Date().toISOString(),
+    server: cfg.host, userAgent: navigator.userAgent, scenarios: [],
+  };
+  const needsTurnCreds = cfg.udp || cfg.tcp || cfg.tls;
+  if (needsTurnCreds && (!cfg.user || !cfg.pass)) {
+    report.error = "勾选了 relay 场景，需填写 TURN 用户名/密码";
+    $("verdict").textContent = "⚠ relay 场景需要 TURN 用户名和密码";
+    $("verdict").className = "verdict warn";
+    $("run").disabled = false;
+    window.__turnTestResult = report;
+    return report;
+  }
+
+  const jobs = [];
+  if (cfg.hostDirect) jobs.push({
+    name: "host↔host 直连", policy: "all", transports: [],
+    expect: ["host↔host"],
+  });
+  if (cfg.srflx) jobs.push({
+    name: "srflx 服务器反射 (stun:" + cfg.host + ")",
+    policy: "all", transports: ["stun"],
+    expect: ["srflx↔srflx", "srflx↔host", "host↔srflx", "host↔host"],
+    // 同机打开页面时 host 候选优先级更高属正常；但 srflx 候选必须被成功收集
+    requireSrflx: true,
+  });
+  if (cfg.udp) jobs.push({
+    name: "relay-UDP 中继回环", policy: "relay", transports: ["udp"],
+    expect: ["relay↔relay"],
+  });
+  if (cfg.tcp) jobs.push({
+    name: "relay-TCP 中继回环", policy: "relay", transports: ["tcp"],
+    expect: ["relay↔relay"],
+  });
+  if (cfg.tls) jobs.push({
+    name: `relay-TLS 中继回环 (turns:${cfg.host.split(":")[0]}:${cfg.tlsPort})`,
+    policy: "relay", transports: ["tls"],
+    expect: ["relay↔relay"],
+  });
+  if (!jobs.length) report.error = "至少勾选一种场景";
+  for (const sc of jobs) {
+    const r = await runScenario(sc, cfg, cfg.count);
+    if (sc.requireSrflx && r.pass && r.candidatePool &&
+        !r.candidatePool.a.srflx && !r.candidatePool.b.srflx) {
+      r.pass = false;
+      r.error = "未收集到 srflx 候选（STUN 不可达？）";
+      log(`${sc.name}: FAIL — ${r.error}`, "bad");
+    }
+    report.scenarios.push(r);
+  }
+  const pass = report.scenarios.filter(s => s.pass).length;
+  report.summary = `${pass}/${report.scenarios.length} 通过`;
+  report.finishedAt = new Date().toISOString();
+  report.verdict = pass === report.scenarios.length ? "PASS" : "FAIL";
+
+  $("report").value = JSON.stringify(report, null, 2);
+  $("verdict").textContent = report.verdict === "PASS"
+    ? `✅ 兼容性测试通过（${report.summary}）`
+    : `❌ 未全部通过（${report.summary}）`;
+  $("verdict").className = "verdict " + (report.verdict === "PASS" ? "ok" : "bad");
+
+  const rows = report.scenarios.map(s => `<tr>
+    <td>${s.scenario}</td><td class="${s.pass ? "" : "bad"}">${s.selected || "-"}</td>
+    <td>${s.iceState || "-"}</td>
+    <td>${s.selectedPath?.rtt || "-"}</td>
+    <td>${s.ok != null ? `${s.ok}/${s.total}` : "-"}</td>
+    <td>${s.rttAvg ? `${s.rttAvg} / ${s.rttP95} ms` : "-"}</td>
+    <td style="font-size:11px">${s.candidatePool ? poolStr(s.candidatePool.a) : "-"}</td>
+    <td class="${s.pass ? "ok" : "bad"}">${s.pass ? "PASS" : "FAIL"}</td>
+    <td class="bad">${s.error || ""}</td></tr>`).join("");
+  $("results").innerHTML =
+    `<table><tr><th>场景</th><th>选中路径</th><th>ICE</th><th>RTT</th><th>消息</th><th>时延 avg/p95</th><th>候选池(A)</th><th>结果</th><th>错误</th></tr>${rows}</table>`;
+  $("run").disabled = false;
+  window.__turnTestResult = report;
+  return report;
+}
+
+// ---------------------------------------------------------------- init
+(function init() {
+  const q = new URLSearchParams(location.search);
+  if (q.get("host")) $("host").value = q.get("host");
+  if (q.get("u")) $("user").value = q.get("u");
+  if (q.get("p")) $("pass").value = q.get("p");
+  if (q.get("tls") === "1") $("t-tls").checked = true;
+  if (q.get("tcp") === "1") $("t-tcp").checked = true;
+  if (!$("host").value) $("host").value = `${location.hostname || "127.0.0.1"}:3478`;
+  $("run").onclick = () => runTurnTest();
+  $("copy").onclick = () => { $("report").select(); document.execCommand("copy"); };
+  window.runTurnTest = runTurnTest;
+  window.__turnTestResult = null;
+  if (q.get("autostart") === "1") runTurnTest();
+})();
+</script>
+</body>
+</html>
