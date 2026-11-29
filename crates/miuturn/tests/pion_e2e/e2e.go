@@ -225,6 +225,10 @@ func findBinary() (string, error) {
 	}
 	wd, _ := os.Getwd()
 	candidates := []string{
+		// workspace layout: crates/miuturn/tests/pion_e2e -> repo root target/
+		filepath.Join(wd, "..", "..", "..", "..", "target/release/miuturn"),
+		filepath.Join(wd, "..", "..", "..", "..", "target/debug/miuturn"),
+		// legacy single-crate layout: tests/pion_e2e -> repo root target/
 		filepath.Join(wd, "..", "..", "target/release/miuturn"),
 		filepath.Join(wd, "..", "..", "target/debug/miuturn"),
 	}
@@ -755,30 +759,48 @@ func buildSendInd(tid []byte, peer net.Addr, data []byte) []byte {
 // TCP framing (RFC 6062)
 // ---------------------------------------------------------------------------
 
+// TCP transport: RFC 5389/5766 send messages back-to-back with no length
+// prefix — each message is self-delimiting. writeTCPFrame just writes the
+// message; readTCPFrame demuxes STUN (< 0x4000, length in the 20-byte
+// header) from ChannelData (0x4000-0x7FFF, [ch][len][data(+pad)]).
 func writeTCPFrame(conn net.Conn, data []byte) error {
-	frame := make([]byte, 2+len(data))
-	binary.BigEndian.PutUint16(frame[0:2], uint16(len(data)))
-	copy(frame[2:], data)
-	_, err := conn.Write(frame)
+	_, err := conn.Write(data)
 	return err
 }
 
 func readTCPFrame(conn net.Conn, buf []byte) (int, error) {
-	lenBuf := make([]byte, 2)
-	if _, err := conn.Read(lenBuf); err != nil {
-		return 0, err
-	}
-	msgLen := int(binary.BigEndian.Uint16(lenBuf))
-	if msgLen > len(buf) {
-		return 0, fmt.Errorf("message too large: %d > %d", msgLen, len(buf))
-	}
-	total := 0
-	for total < msgLen {
-		n, err := conn.Read(buf[total:msgLen])
+	have := 0
+	for have < 4 {
+		n, err := conn.Read(buf[have:])
 		if err != nil {
 			return 0, err
 		}
-		total += n
+		have += n
+	}
+	total := 0
+	if v := int(binary.BigEndian.Uint16(buf[0:2])); v < 0x4000 {
+		// STUN: bytes [2:4] count the payload after the 20-byte header.
+		for have < 20 {
+			n, err := conn.Read(buf[have:])
+			if err != nil {
+				return 0, err
+			}
+			have += n
+		}
+		total = 20 + int(binary.BigEndian.Uint16(buf[2:4]))
+	} else {
+		declared := int(binary.BigEndian.Uint16(buf[2:4]))
+		total = 4 + declared // TCP ChannelData is unpadded (RFC 5766 §11.4)
+	}
+	if total > len(buf) {
+		return 0, fmt.Errorf("message too large: %d > %d", total, len(buf))
+	}
+	for have < total {
+		n, err := conn.Read(buf[have:])
+		if err != nil {
+			return 0, err
+		}
+		have += n
 	}
 	return total, nil
 }

@@ -572,17 +572,22 @@ DataChannel echo 校验 + getStats RTT，输出 JSON 报告（`复制` 按钮可
 `tests/rustrtc_turn_test.rs`：rustrtc PeerConnection 以 relay 策略经 miuturn
 建联 + DataChannel 数据一致性。
 
-**3. Go 协议栈 e2e**（`tests/pion_e2e/e2e.go`，手写 STUN/TURN 深层覆盖）
+**3. Go 客户端兼容性**（`tests/pion_e2e/`）
 
-覆盖 UDP/TCP Allocate、Send/ChannelData 双通道、权限、Refresh、
-重连 ReAllocate、并发与长寿压测（`MIUTURN_STRESS=1`）：
+- **真 pion/webrtc 客户端**（`real_webrtc_test.go`，`go test -v`）：pion
+  PeerConnection 以 relay 策略经 miuturn 中继，DataChannel 双向 echo +
+  relay 候选断言，覆盖 UDP 与 TURN-over-TCP 两种传输：
 
-```bash
-cd crates/miuturn/tests/pion_e2e && go run e2e.go
-# 或指向已运行实例：
-MIUTURN_UDP_ADDR=127.0.0.1:3478 MIUTURN_TCP_ADDR=127.0.0.1:3478 \
-MIUTURN_REALM=test-realm MIUTURN_USER=admin MIUTURN_PASS=password go run e2e.go
-```
+  ```bash
+  cd crates/miuturn/tests/pion_e2e && go test -v
+  # 指向已运行实例：
+  MIUTURN_UDP_ADDR=127.0.0.1:3478 MIUTURN_TCP_ADDR=127.0.0.1:3478 \
+  MIUTURN_USER=admin MIUTURN_PASS=xxx go test -v
+  ```
+
+- **手写协议栈 e2e**（`e2e.go`，`go run e2e.go`）：UDP/TCP Allocate、
+  Send/ChannelData 双通道、权限、Refresh、重连 ReAllocate、并发与长寿
+  压测（`MIUTURN_STRESS=1`）的深层协议覆盖。
 
 **代码覆盖度**（`cargo llvm-cov`，需 nightly llvm-tools）：
 

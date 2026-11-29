@@ -960,6 +960,7 @@ impl TurnServer {
         info!("TURN TCP server listening on {}", addr);
         loop {
             let (socket, peer_addr) = listener.accept().await?;
+            debug!(%peer_addr, "TCP client connected");
             let server = self.clone();
             tokio::spawn(async move {
                 let (mut tcp_reader, tcp_writer) = tokio::io::split(socket);
@@ -988,19 +989,48 @@ impl TurnServer {
                     buf.reserve(1024);
                     match tcp_reader.read_buf(&mut buf).await {
                         Ok(0) => break,
-                        Ok(_) => {
+                        Ok(n) => {
+                            trace!(n, %peer_addr, "TCP bytes read");
                             loop {
-                                if buf.len() < 2 {
+                                // RFC 5389 §7.2.2 / RFC 5766 §11.2: STUN over
+                                // TCP is self-delimiting — no framing prefix.
+                                // Demux by the first byte: types < 0x4000 are
+                                // STUN (20-byte header carries the length),
+                                // 0x4000-0x7FFF are ChannelData (4-byte header
+                                // + payload padded to a 4-byte boundary).
+                                if buf.len() < 4 {
                                     break;
                                 }
-                                let msg_len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
-                                let total = 2 + msg_len;
+                                let first = (buf[0] as u16) << 8 | buf[1] as u16;
+                                let is_stun = first < 0x4000;
+                                let total;
+                                if is_stun {
+                                    if buf.len() < 20 {
+                                        break;
+                                    }
+                                    let msg_len = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                                    total = 20 + msg_len;
+                                } else {
+                                    let declared = u16::from_be_bytes([buf[2], buf[3]]) as usize;
+                                    // RFC 5766 §11.4: padding is a UDP demux aid;
+                                    // TCP frames are unpadded. pion pads anyway
+                                    // (transport-agnostic encoder), so skip a
+                                    // trailing zero pad when the declared length
+                                    // is not 4-aligned.
+                                    total = 4 + declared;
+                                }
                                 if buf.len() < total {
                                     break;
                                 }
 
                                 let msg_bytes = buf.split_to(total).freeze();
-                                let msg_data = msg_bytes.slice(2..);
+                                let msg_data = msg_bytes.slice(..);
+                                if !is_stun && total % 4 != 0 {
+                                    let pad = (4 - total % 4) % 4;
+                                    if buf.len() >= pad && buf[..pad].iter().all(|b| *b == 0) {
+                                        let _ = buf.split_to(pad);
+                                    }
+                                }
 
                                 if let Some(response) =
                                     handle_tcp_message(&msg_data, &server, peer_addr).await
@@ -1013,11 +1043,9 @@ impl TurnServer {
                                         );
                                         break;
                                     }
-                                    let mut frame = Vec::with_capacity(2 + rlen);
-                                    frame.push((rlen >> 8) as u8);
-                                    frame.push((rlen & 0xFF) as u8);
-                                    frame.extend_from_slice(&response);
-                                    match tcp_tx.try_send(frame) {
+                                    // Standard clients read responses
+                                    // self-delimited (no framing prefix).
+                                    match tcp_tx.try_send(response.to_vec()) {
                                         Ok(()) => {}
                                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                                             warn!(
@@ -1180,7 +1208,9 @@ async fn handle_tcp_message(
         let channel_num = (data[0] as u16) << 8 | (data[1] as u16);
         if (0x4000..=0x7FFF).contains(&channel_num) {
             let declared_len = u16::from_be_bytes([data[2], data[3]]) as usize;
-            // Validate the declared length matches actual payload (RFC 5766 §11.4)
+            // TCP frames arrive unpadded (the demux strips any pion-style
+            // trailing pad before we see the frame), so validate strictly:
+            // 4-byte header + declared payload.
             if 4 + declared_len != data.len() {
                 warn!(
                     "TCP ChannelData length mismatch from {}: declared={} actual={}",
@@ -1264,8 +1294,12 @@ async fn handle_udp_message(
     let channel_num = (data[0] as u16) << 8 | (data[1] as u16);
     if (0x4000..=0x7FFF).contains(&channel_num) {
         let declared_len = u16::from_be_bytes([data[2], data[3]]) as usize;
-        // Validate the declared length matches actual payload (RFC 5766 §11.4)
-        if 4 + declared_len != data.len() {
+        // RFC 5766 §11.4: UDP ChannelData MAY be padded to a 4-byte boundary;
+        // the 1-3 padding bytes are NOT included in the length field. pion and
+        // coturn clients pad, so accept trailing padding instead of strict
+        // equality (which drops every padded message).
+        let padding = data.len().saturating_sub(4 + declared_len);
+        if padding > 3 {
             warn!(
                 "UDP ChannelData length mismatch from {}: declared={} actual={}",
                 peer_addr,
@@ -1274,7 +1308,7 @@ async fn handle_udp_message(
             );
             return None;
         }
-        let payload = data.slice(4..);
+        let payload = data.slice(4..4 + declared_len);
 
         // Resolve the bound peer for this channel, then route through
         // send_to_peer so UDP channel traffic takes the same-server
@@ -1691,6 +1725,42 @@ fn verify_turn_auth(
     let key = compute_message_integrity_key(&username, &server.realm, credential.password());
 
     if !verify_message_integrity(msg, &key) {
+        // Interop diagnostics: when a client's authenticated message fails
+        // HMAC, dump the re-encoded pre-MI bytes + attribute list so the
+        // exact HMAC input can be compared with the client's construction.
+        let mut dbg_partial = Message {
+            header: msg.header.clone(),
+            attributes: Vec::new(),
+        };
+        for attr in &msg.attributes {
+            if attr.attr_type == Attribute::MESSAGE_INTEGRITY {
+                break;
+            }
+            dbg_partial.attributes.push(attr.clone());
+        }
+        let mut dbg_buf = BytesMut::new();
+        dbg_partial.header.encode(&mut dbg_buf);
+        let _hdr_len = dbg_buf.len();
+        for attr in &dbg_partial.attributes {
+            attr.encode(&mut dbg_buf);
+        }
+        let attr_types: Vec<u16> = msg
+            .attributes
+            .iter()
+            .map(|a| a.attr_type)
+            .collect();
+        debug!(
+            %client_addr,
+            wire_len = dbg_buf.len(),
+            declared_len = msg.header.message_length,
+            ?attr_types,
+            hex = %dbg_buf
+                .iter()
+                .map(|b| format!("{:02x}", b))
+                .collect::<Vec<_>>()
+                .join(""),
+            "401 integrity debug dump"
+        );
         debug!(
             %client_addr,
             method = ?msg.header.method,

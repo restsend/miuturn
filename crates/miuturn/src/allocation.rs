@@ -2222,12 +2222,12 @@ async fn spawn_allocation_task(
 
 /// Frame a STUN/ChannelData message with the RFC 6062 2-byte length prefix
 /// used on TURN-over-TCP connections.
+// TCP framing: RFC 5389/5766 send messages back-to-back with no length
+// prefix — each message (STUN or ChannelData) is self-delimiting, so the
+// frame IS the message. Kept as a function so the (non-)framing decision
+// lives in one place.
 fn frame_for_tcp(message: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(2 + message.len());
-    framed.push((message.len() >> 8) as u8);
-    framed.push((message.len() & 0xFF) as u8);
-    framed.extend_from_slice(message);
-    framed
+    message.to_vec()
 }
 
 type ChannelMap = HashMap<(SocketAddr, u16), Arc<ChannelBinding>>;
