@@ -1,0 +1,22 @@
+[Unit]
+Description=miuturn-probe — bypass network-quality probe for TURN relays
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/miuturn-probe --config /etc/miuprobe/probe.toml
+Restart=always
+RestartSec=5
+# Capture needs raw packet access
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=true
+User=nobody
+Group=nogroup
+# audit dir must be writable by nobody, or chown it explicitly
+StateDirectory=miuprobe
+ReadWritePaths=/var/lib/miuprobe
+
+[Install]
+WantedBy=multi-user.target

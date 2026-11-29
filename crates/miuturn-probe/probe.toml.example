@@ -1,0 +1,37 @@
+# miuturn-probe configuration (flat keys — matches ProbeConfig)
+# The probe learns everything from the wire (STUN XOR-RELAYED-ADDRESS etc.);
+# nothing here is required for correctness — it only tunes capture and output.
+
+# Capture interface: "any" (Linux), a device name, or "auto".
+interface = "any"
+# TURN listening port (client leg). RFC-conventional default.
+turn_port = 3478
+# OPTIONAL capture-filter tightening for the relay port range. Only set this
+# if you are certain of the server's relay range; leave empty for correctness.
+# relay_portrange_hint = "49152-65535"
+# Extra raw BPF appended (optional).
+# bpf_extra = "not host 192.0.2.9"
+# Capture snaplen. Full STUN control messages (~120-300B) must fit so the
+# wire-learned allocation table works; large media datagrams are truncated
+# after their RTP header — that is all measurement needs. Payloads are never
+# persisted.
+snaplen = 320
+buffer_mb = 32
+promisc = true
+
+# --- audit output -----------------------------------------------------------
+# Hourly rotated .jsonl.gz streams: audit_dir/YYYY/MM/DD/qos-YYYYMMDDTHH.jsonl.gz
+audit_dir = "/var/lib/miuprobe/audit"
+# Delete audit day-directories older than this. 0 keeps everything.
+retention_days = 30
+
+# --- exposition ---------------------------------------------------------------
+metrics_addr = "0.0.0.0:9710"
+
+# --- measurement tuning ---------------------------------------------------------
+# Close an allocation's audit record after this many seconds with no traffic.
+idle_timeout_secs = 300
+# Reorder tolerance: a missing sequence is counted as loss only after this
+# many milliseconds (RFC 3550-style judgement delay).
+loss_finalize_ms = 2000
+log_level = "info"

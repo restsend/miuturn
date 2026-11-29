@@ -1,7 +1,8 @@
-/target
-miuturn.toml
+target/
 Cargo.lock
-static/turn_test.html
+miuturn.toml
+probe.toml
+crates/miuturn/static/turn_test.html
 .DS_Store
 __pycache__/
 AGENTS.md

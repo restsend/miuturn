@@ -11,6 +11,6 @@ main:
           exports:
             info: IMAGE_TAG
         - name: docker build
-          script: docker build -t $IMAGE_TAG .
+          script: docker build -f crates/miuturn/Dockerfile -t $IMAGE_TAG .
         - name: push image
           script: docker push $IMAGE_TAG

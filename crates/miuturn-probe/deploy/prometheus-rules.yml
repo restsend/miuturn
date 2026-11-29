@@ -1,0 +1,36 @@
+groups:
+  - name: miuprobe
+    rules:
+      # Capture self-attestation: if the probe's own kernel buffer drops
+      # packets, the loss numbers are degraded — page immediately.
+      - alert: MiuprobeCaptureDropping
+        expr: increase(miuprobe_capture_dropped_total[5m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "probe capture is dropping packets on {{ $labels.instance }}"
+          description: >
+            The capture kernel buffer overflowed. Loss/burst measurements are
+            unreliable until this returns to zero (raise buffer_mb / snaplen
+            / narrow the BPF filter).
+
+      # Probe heartbeat
+      - alert: MiuprobeDown
+        expr: up{job="miuprobe"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "miuturn-probe unreachable"
+
+      # Sustained bad loss on any allocation leg
+      - alert: MiuprobeLegLossBad
+        expr: miuprobe_loss_ratio > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: >
+            leg loss > 5% (user={{ $labels.user }} relay={{ $labels.relay }}
+            leg={{ $labels.leg }}) — access-network upstream loss
