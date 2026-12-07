@@ -472,6 +472,10 @@ pub struct ServerStats {
     pub active_allocations: AtomicU64,
     pub total_bytes_relayed: AtomicU64,
     pub total_messages: AtomicU64,
+    /// Packets dropped because a dispatch/worker queue was full (worker queue,
+    /// per-allocation pump). Overflow counter for the field: sustained growth
+    /// means input exceeds relay drain rate on some worker/pump.
+    pub total_queue_drops: AtomicU64,
 }
 
 impl Clone for ServerStats {
@@ -481,6 +485,7 @@ impl Clone for ServerStats {
             active_allocations: AtomicU64::new(self.active_allocations.load(Ordering::Relaxed)),
             total_bytes_relayed: AtomicU64::new(self.total_bytes_relayed.load(Ordering::Relaxed)),
             total_messages: AtomicU64::new(self.total_messages.load(Ordering::Relaxed)),
+            total_queue_drops: AtomicU64::new(self.total_queue_drops.load(Ordering::Relaxed)),
         }
     }
 }
@@ -492,6 +497,7 @@ impl Default for ServerStats {
             active_allocations: AtomicU64::new(0),
             total_bytes_relayed: AtomicU64::new(0),
             total_messages: AtomicU64::new(0),
+            total_queue_drops: AtomicU64::new(0),
         }
     }
 }
@@ -503,6 +509,7 @@ impl ServerStats {
             active_allocations: self.active_allocations.load(Ordering::Relaxed),
             total_bytes_relayed: self.total_bytes_relayed.load(Ordering::Relaxed),
             total_messages: self.total_messages.load(Ordering::Relaxed),
+            total_queue_drops: self.total_queue_drops.load(Ordering::Relaxed),
         }
     }
 }
@@ -513,6 +520,7 @@ pub struct ServerStatsSnapshot {
     pub active_allocations: u64,
     pub total_bytes_relayed: u64,
     pub total_messages: u64,
+    pub total_queue_drops: u64,
 }
 
 /// Pacing picture for one live allocation (see [`AllocationTable::pacing_snapshot`]).
@@ -1464,13 +1472,20 @@ impl AllocationTable {
                     from_relayed,
                     data: Bytes::copy_from_slice(data),
                 };
-                if let Err(err) = target_tx.send(msg).await {
-                    warn!(
+                // Non-blocking enqueue: a worker serves every client hashed to
+                // it, so blocking here on a congested target pump (slow peer
+                // path, pacing burst) would stall those other clients too —
+                // their packets then overflow the worker queue and drop
+                // ("Worker N queue full" storms). Congestion on one target
+                // stays local: overflow drops THIS packet with a counter, the
+                // client's own retransmit/rec over UDP recovers it.
+                if target_tx.try_send(msg).is_err() {
+                    self.stats.total_queue_drops.fetch_add(1, Ordering::Relaxed);
+                    debug!(
                         %client_addr,
                         %peer,
                         payload_len = data.len(),
-                        error = %err,
-                        "internal delivery queue closed on target allocation"
+                        "internal delivery queue full — packet dropped, worker not blocked"
                     );
                     return None;
                 }

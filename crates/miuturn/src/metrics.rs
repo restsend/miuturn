@@ -157,6 +157,9 @@ impl Metrics {
             active_allocations: snap.active_allocations,
             total_bytes_relayed: snap.total_bytes_relayed,
             total_messages: snap.total_messages,
+            // queue-drop counter lives on the live ServerStats (see
+            // export_prometheus_with_stats); the collector never sees drops.
+            total_queue_drops: 0,
         };
         let mut output = export_core_metrics(&stats);
         self.push_extended_metrics(&mut output);
@@ -236,6 +239,10 @@ pub fn export_core_metrics(stats: &crate::allocation::ServerStatsSnapshot) -> St
     output.push_str("# HELP turn_total_messages Total messages relayed\n");
     output.push_str("# TYPE turn_total_messages counter\n");
     output.push_str(&format!("turn_total_messages {}\n", stats.total_messages));
+
+    output.push_str("# HELP turn_total_queue_drops Messages dropped because a dispatch or pump queue was full\n");
+    output.push_str("# TYPE turn_total_queue_drops counter\n");
+    output.push_str(&format!("turn_total_queue_drops {}\n", stats.total_queue_drops));
     output
 }
 
@@ -416,6 +423,7 @@ mod tests {
             active_allocations: 7,
             total_bytes_relayed: 123456,
             total_messages: 999,
+                total_queue_drops: 0,
         };
         let output = metrics.export_prometheus_with_stats(&stats);
 

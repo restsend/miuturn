@@ -1145,6 +1145,7 @@ mod tests {
                 active_allocations: 5,
                 total_bytes_relayed: 1000,
                 total_messages: 50,
+                total_queue_drops: 0,
             });
         let state = HealthState { stats_fn };
         let cloned = state.clone();
@@ -1200,6 +1201,7 @@ mod tests {
                     active_allocations: 0,
                     total_bytes_relayed: 0,
                     total_messages: 0,
+                total_queue_drops: 0,
                 }),
             },
             auth: Arc::new(AuthManager::new("test".to_string())),
@@ -1257,6 +1259,7 @@ mod tests {
                     active_allocations: 0,
                     total_bytes_relayed: 0,
                     total_messages: 0,
+                total_queue_drops: 0,
                 }),
             },
             auth: Arc::new(AuthManager::new("test".to_string())),
@@ -1291,6 +1294,7 @@ mod tests {
             active_allocations: 0,
             total_bytes_relayed: 0,
             total_messages: 0,
+                total_queue_drops: 0,
         })
     }
 

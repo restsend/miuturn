@@ -1143,8 +1143,10 @@ impl TurnServer {
             Vec::with_capacity(num_workers);
 
         // Per-worker queue size. Large enough to absorb bursts (ICE consent,
-        // reconnect storms) without dropping; overflow is still logged.
-        const WORKER_QUEUE_SIZE: usize = 4096;
+        // reconnect storms, client retransmit storms after a packet loss
+        // episode) without dropping; overflow is still logged (rate-limited)
+        // and counted in ServerStats::total_queue_drops.
+        const WORKER_QUEUE_SIZE: usize = 16384;
 
         // Spawn worker tasks - each with its own channel
         for _i in 0..num_workers {
@@ -1168,8 +1170,11 @@ impl TurnServer {
 
         // Main loop - receives datagrams and distributes by stable client hash
         let socket_clone = socket.clone();
+        let stats = self.allocation_table.stats();
         tokio::spawn(async move {
             let mut buf = vec![0u8; 65536];
+            let last_drop_log: Vec<parking_lot::Mutex<Option<std::time::Instant>>> =
+                (0..num_workers).map(|_| parking_lot::Mutex::new(None)).collect();
 
             loop {
                 let (len, peer_addr) = match socket_clone.recv_from(&mut buf).await {
@@ -1189,7 +1194,19 @@ impl TurnServer {
 
                 // Stable distribution by client address: preserves per-client ordering.
                 if senders[worker_idx].try_send((data, peer_addr)).is_err() {
-                    error!("Worker {} queue full, dropping message", worker_idx);
+                    // Rate-limited: at storm rates an error-per-drop log line
+                    // itself steals the worker's CPU and deepens the stall.
+                    // First drop per second per worker logs; the rest only
+                    // bump the counter (visible in the stats dump).
+                    stats
+                        .total_queue_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let now = std::time::Instant::now();
+                    let mut last = last_drop_log[worker_idx].lock();
+                    if last.map(|t| now.duration_since(t).as_secs() >= 1).unwrap_or(true) {
+                        *last = Some(now);
+                        error!("Worker {} queue full, dropping messages (count in stats.total_queue_drops)", worker_idx);
+                    }
                 }
             }
         });
