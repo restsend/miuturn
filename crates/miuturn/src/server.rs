@@ -952,6 +952,12 @@ impl TurnServer {
         });
     }
 
+    /// Idle-read timeout for TURN-over-TCP connections. coturn's
+    /// TCP_IDLE_TIMEOUT default (900 s): a live client refreshes its 600 s
+    /// allocation on this connection well inside the window, so a read that
+    /// idles out this long means a dead or hostile peer holding a socket.
+    const TCP_IDLE_READ_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(900);
+
     pub async fn run_tcp(
         &self,
         addr: SocketAddr,
@@ -984,12 +990,26 @@ impl TurnServer {
                     }
                 });
 
-                let mut buf = BytesMut::with_capacity(65536);
+                // Lazy read buffer: starts small and grows to the peak demand
+                // (BytesMut keeps capacity across frames). An upfront 64 KiB
+                // per connection made idle-connection floods a cheap memory
+                // amplification vector (64 KiB × N sockets before a single
+                // byte of TURN traffic).
+                let mut buf = BytesMut::with_capacity(2048);
                 loop {
                     buf.reserve(1024);
-                    match tcp_reader.read_buf(&mut buf).await {
-                        Ok(0) => break,
-                        Ok(n) => {
+                    // coturn's TCP_IDLE_TIMEOUT default: reap connections that
+                    // stop sending. A live client refreshes its allocation
+                    // (lifetime 600 s) well inside this window; a silent one
+                    // is dead or hostile and only holds a socket + buffer.
+                    let read = tokio::time::timeout(Self::TCP_IDLE_READ_TIMEOUT, tcp_reader.read_buf(&mut buf)).await;
+                    match read {
+                        Err(_elapsed) => {
+                            info!(%peer_addr, "TCP client idle for {:?}, closing", Self::TCP_IDLE_READ_TIMEOUT);
+                            break;
+                        }
+                        Ok(Ok(0)) => break,
+                        Ok(Ok(n)) => {
                             trace!(n, %peer_addr, "TCP bytes read");
                             loop {
                                 // RFC 5389 §7.2.2 / RFC 5766 §11.2: STUN over
@@ -1012,12 +1032,16 @@ impl TurnServer {
                                     total = 20 + msg_len;
                                 } else {
                                     let declared = u16::from_be_bytes([buf[2], buf[3]]) as usize;
-                                    // RFC 5766 §11.4: padding is a UDP demux aid;
-                                    // TCP frames are unpadded. pion pads anyway
-                                    // (transport-agnostic encoder), so skip a
-                                    // trailing zero pad when the declared length
-                                    // is not 4-aligned.
-                                    total = 4 + declared;
+                                    // RFC 8656 §12.5: over TCP the ChannelData
+                                    // message is padded to a 4-byte boundary and
+                                    // the padding is NOT counted in the length
+                                    // field. Treat the padding as part of the
+                                    // frame: a read chunk that ends between the
+                                    // payload and its padding must not leak the
+                                    // pad bytes into the demux as a "STUN"
+                                    // header (first two bytes 00 00), which
+                                    // desyncs the whole stream.
+                                    total = 4 + declared + (4 - (declared % 4)) % 4;
                                 }
                                 if buf.len() < total {
                                     break;
@@ -1025,12 +1049,6 @@ impl TurnServer {
 
                                 let msg_bytes = buf.split_to(total).freeze();
                                 let msg_data = msg_bytes.slice(..);
-                                if !is_stun && total % 4 != 0 {
-                                    let pad = (4 - total % 4) % 4;
-                                    if buf.len() >= pad && buf[..pad].iter().all(|b| *b == 0) {
-                                        let _ = buf.split_to(pad);
-                                    }
-                                }
 
                                 if let Some(response) =
                                     handle_tcp_message(&msg_data, &server, peer_addr).await
@@ -1076,7 +1094,7 @@ impl TurnServer {
                                 }
                             }
                         }
-                        Err(e) => {
+                        Ok(Err(e)) => {
                             error!("TCP read error from {}: {}", peer_addr, e);
                             break;
                         }
@@ -1225,10 +1243,12 @@ async fn handle_tcp_message(
         let channel_num = (data[0] as u16) << 8 | (data[1] as u16);
         if (0x4000..=0x7FFF).contains(&channel_num) {
             let declared_len = u16::from_be_bytes([data[2], data[3]]) as usize;
-            // TCP frames arrive unpadded (the demux strips any pion-style
-            // trailing pad before we see the frame), so validate strictly:
-            // 4-byte header + declared payload.
-            if 4 + declared_len != data.len() {
+            // RFC 8656 §12.5: the length field excludes the 1-3 padding bytes
+            // that frame the message to a 4-byte boundary on stream
+            // transports. The demux guarantees the whole padded frame is
+            // here, so declared_len wins and trailing padding is ignored —
+            // mirroring the UDP path's tolerance.
+            if 4 + declared_len > data.len() {
                 warn!(
                     "TCP ChannelData length mismatch from {}: declared={} actual={}",
                     peer_addr,
@@ -1237,7 +1257,7 @@ async fn handle_tcp_message(
                 );
                 return None;
             }
-            let payload = data.slice(4..);
+            let payload = data.slice(4..4 + declared_len);
 
             // Resolve the bound peer for this channel, then route through
             // send_to_peer so TCP channel traffic takes the same-server

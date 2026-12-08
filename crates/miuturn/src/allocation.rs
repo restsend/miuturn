@@ -2004,7 +2004,7 @@ async fn spawn_allocation_task(
                                 channel_scratch.put_slice(&buf[..len]);
 
                                 if let Some(ref tx) = tcp_client_tx {
-                                    let framed = frame_for_tcp(&channel_scratch);
+                                    let framed = frame_channel_data_for_tcp(&channel_scratch);
                                     if let Err(e) = tx.try_send(framed) {
                                         warn!(%client_addr, "TCP forward to client failed: {}", e);
                                     }
@@ -2166,7 +2166,7 @@ async fn spawn_allocation_task(
                                 channel_scratch.put_slice(&data);
 
                                 if let Some(ref tx) = tcp_client_tx {
-                                    let framed = frame_for_tcp(&channel_scratch);
+                                    let framed = frame_channel_data_for_tcp(&channel_scratch);
                                     if let Err(e) = tx.try_send(framed) {
                                         warn!(%client_addr, "TCP forward to client failed: {}", e);
                                     }
@@ -2243,6 +2243,24 @@ async fn spawn_allocation_task(
 // lives in one place.
 fn frame_for_tcp(message: &[u8]) -> Vec<u8> {
     message.to_vec()
+}
+
+/// Frame a peer->client ChannelData for a TURN-over-TCP connection.
+///
+/// RFC 8656 §12.5: over TCP the ChannelData message MUST be padded to a
+/// multiple of four bytes (padding not reflected in the length field) so the
+/// receiving demux can locate the next frame. Strict receivers (coturn's
+/// stream demux sets mandatory_padding for stream sockets) silently drop
+/// unpadded ChannelData, breaking media for every 4-unaligned payload.
+fn frame_channel_data_for_tcp(frame: &[u8]) -> Vec<u8> {
+    let pad = (4 - (frame.len() % 4)) % 4;
+    if pad == 0 {
+        return frame.to_vec();
+    }
+    let mut padded = Vec::with_capacity(frame.len() + pad);
+    padded.extend_from_slice(frame);
+    padded.resize(frame.len() + pad, 0);
+    padded
 }
 
 type ChannelMap = HashMap<(SocketAddr, u16), Arc<ChannelBinding>>;
