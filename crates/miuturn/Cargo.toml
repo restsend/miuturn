@@ -1,6 +1,6 @@
 [package]
 name = "miuturn"
-version = "0.5.4"
+version = "0.5.5"
 edition = "2024"
 description = "A high-performance TURN server implemented in Rust, designed for WebRTC applications."
 authors = ["jinti<shenjindi@fourz.cn>"]
@@ -9,6 +9,7 @@ license = "MIT"
 [dependencies]
 tokio = { version = "1", features = ["full"] }
 bytes = "1"
+futures-util = { version = "0.3", features = ["std", "async-await"] }
 async-trait = "0.1"
 hyper = { version = "1", features = ["full"] }
 hyper-util = { version = "0.1", features = ["full"] }

@@ -476,6 +476,16 @@ pub struct ServerStats {
     /// per-allocation pump). Overflow counter for the field: sustained growth
     /// means input exceeds relay drain rate on some worker/pump.
     pub total_queue_drops: AtomicU64,
+    /// Packets dropped because the worker task behind the dispatch channel has
+    /// died (panic). Field case 2026-12-08: a forged UDP ChannelData frame
+    /// panicked the worker; every client hashed to that bucket was then
+    /// silently dropped for 24 h while logs only said "queue full" — the
+    /// counter makes the distinction explicit so an operator greps for the
+    /// panic, not the traffic graph.
+    pub total_worker_closed_drops: AtomicU64,
+    /// Times a per-packet handler panicked inside a worker. The worker is now
+    /// panic-isolated (catch_unwind), so this counts incidents, not deaths.
+    pub worker_panics: AtomicU64,
 }
 
 impl Clone for ServerStats {
@@ -486,6 +496,10 @@ impl Clone for ServerStats {
             total_bytes_relayed: AtomicU64::new(self.total_bytes_relayed.load(Ordering::Relaxed)),
             total_messages: AtomicU64::new(self.total_messages.load(Ordering::Relaxed)),
             total_queue_drops: AtomicU64::new(self.total_queue_drops.load(Ordering::Relaxed)),
+            total_worker_closed_drops: AtomicU64::new(
+                self.total_worker_closed_drops.load(Ordering::Relaxed),
+            ),
+            worker_panics: AtomicU64::new(self.worker_panics.load(Ordering::Relaxed)),
         }
     }
 }
@@ -498,6 +512,8 @@ impl Default for ServerStats {
             total_bytes_relayed: AtomicU64::new(0),
             total_messages: AtomicU64::new(0),
             total_queue_drops: AtomicU64::new(0),
+            total_worker_closed_drops: AtomicU64::new(0),
+            worker_panics: AtomicU64::new(0),
         }
     }
 }
@@ -510,6 +526,10 @@ impl ServerStats {
             total_bytes_relayed: self.total_bytes_relayed.load(Ordering::Relaxed),
             total_messages: self.total_messages.load(Ordering::Relaxed),
             total_queue_drops: self.total_queue_drops.load(Ordering::Relaxed),
+            total_worker_closed_drops: self
+                .total_worker_closed_drops
+                .load(Ordering::Relaxed),
+            worker_panics: self.worker_panics.load(Ordering::Relaxed),
         }
     }
 }
@@ -521,6 +541,8 @@ pub struct ServerStatsSnapshot {
     pub total_bytes_relayed: u64,
     pub total_messages: u64,
     pub total_queue_drops: u64,
+    pub total_worker_closed_drops: u64,
+    pub worker_panics: u64,
 }
 
 /// Pacing picture for one live allocation (see [`AllocationTable::pacing_snapshot`]).

@@ -160,6 +160,8 @@ impl Metrics {
             // queue-drop counter lives on the live ServerStats (see
             // export_prometheus_with_stats); the collector never sees drops.
             total_queue_drops: 0,
+            total_worker_closed_drops: 0,
+            worker_panics: 0,
         };
         let mut output = export_core_metrics(&stats);
         self.push_extended_metrics(&mut output);
@@ -424,6 +426,7 @@ mod tests {
             total_bytes_relayed: 123456,
             total_messages: 999,
                 total_queue_drops: 0,
+                total_worker_closed_drops: 0,                worker_panics: 0,
         };
         let output = metrics.export_prometheus_with_stats(&stats);
 

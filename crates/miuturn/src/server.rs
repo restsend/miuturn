@@ -1,4 +1,5 @@
 use crate::allocation::{AllocationTable, ChannelTable, ConnPacing, ServerStatsSnapshot};
+use futures_util::FutureExt;
 use crate::auth::{AuthManager, User, UserType};
 use crate::config::ExpiredTokenPolicy;
 use crate::message::{
@@ -770,6 +771,7 @@ impl TurnServer {
                 let total = stats
                     .total_allocations
                     .load(std::sync::atomic::Ordering::Relaxed) as u64;
+                let current_stats = stats.snapshot();
 
                 let has_change = if skip_if_no_change {
                     current_bytes != prev_bytes
@@ -791,13 +793,16 @@ impl TurnServer {
                         format_messages_and_rate(current_messages, messages_delta, interval_secs);
 
                     tracing::info!(
-                        "[STATS] Active: {} | Total: {} | Bytes: {} (+{}/s) | Messages: {} (+{}/s)",
+                        "[STATS] Active: {} | Total: {} | Bytes: {} (+{}/s) | Messages: {} (+{}/s) | QueueFullDrops: {} | ClosedDrops: {} | WorkerPanics: {}",
                         active,
                         total,
                         bytes_str,
                         bytes_rate_str,
                         msg_str,
-                        msg_rate_str
+                        msg_rate_str,
+                        current_stats.total_queue_drops,
+                        current_stats.total_worker_closed_drops,
+                        current_stats.worker_panics
                     );
                 }
 
@@ -1167,20 +1172,49 @@ impl TurnServer {
         const WORKER_QUEUE_SIZE: usize = 16384;
 
         // Spawn worker tasks - each with its own channel
-        for _i in 0..num_workers {
+        for worker_idx in 0..num_workers {
             let server = self.clone();
             let socket = socket.clone();
+            let stats_w = self.allocation_table.stats();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<(Bytes, SocketAddr)>(WORKER_QUEUE_SIZE);
             senders.push(tx);
 
             tokio::spawn(async move {
-                // Each worker processes only messages sent to its channel
+                // Each worker processes only messages sent to its channel.
+                //
+                // The handler is panic-isolated (catch_unwind): a malformed
+                // packet used to kill this task, after which the dispatch
+                // channel stayed closed and *every* client hashed to this
+                // bucket was silently dropped for as long as the process ran
+                // (field: 2026-12-08, forged ChannelData → 24 h of "queue
+                // full" that was really a closed channel). A panic now costs
+                // exactly the one offending packet.
                 while let Some((data, peer_addr)) = rx.recv().await {
-                    if let Some(response) =
-                        handle_udp_message(&socket, data, peer_addr, &server).await
-                        && let Err(e) = socket.send_to(&response, &peer_addr).await
-                    {
-                        error!("UDP send error: {}", e);
+                    tracing::trace!(worker = worker_idx, len = data.len(), "worker: packet dequeued");
+                    let handled = std::panic::AssertUnwindSafe(handle_udp_message(
+                        &socket,
+                        data.clone(),
+                        peer_addr,
+                        &server,
+                    ))
+                    .catch_unwind()
+                    .await;
+                    tracing::trace!(worker = worker_idx, "worker: packet handled");
+                    match handled {
+                        Ok(Some(response)) => {
+                            if let Err(e) = socket.send_to(&response, &peer_addr).await {
+                                error!("UDP send error: {}", e);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_panic) => {
+                            stats_w.worker_panics.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            error!(
+                                worker = worker_idx,
+                                %peer_addr,
+                                "worker: per-packet handler panicked — packet dropped, worker survived"
+                            );
+                        }
                     }
                 }
             });
@@ -1211,19 +1245,38 @@ impl TurnServer {
                 };
 
                 // Stable distribution by client address: preserves per-client ordering.
-                if senders[worker_idx].try_send((data, peer_addr)).is_err() {
+                if let Err(err) = senders[worker_idx].try_send((data, peer_addr)) {
                     // Rate-limited: at storm rates an error-per-drop log line
                     // itself steals the worker's CPU and deepens the stall.
                     // First drop per second per worker logs; the rest only
                     // bump the counter (visible in the stats dump).
-                    stats
-                        .total_queue_drops
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    //
+                    // Closed and Full are different failures with different
+                    // remedies and must not share a counter: Full = traffic
+                    // exceeds drain rate (scale workers), Closed = the worker
+                    // task has died (grep for panics; pre-0.5.5 this used to
+                    // masquerade as endless "queue full" at trivial traffic).
                     let now = std::time::Instant::now();
                     let mut last = last_drop_log[worker_idx].lock();
                     if last.map(|t| now.duration_since(t).as_secs() >= 1).unwrap_or(true) {
                         *last = Some(now);
-                        error!("Worker {} queue full, dropping messages (count in stats.total_queue_drops)", worker_idx);
+                        if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
+                            error!(
+                                "Worker {} task is DEAD (channel closed) — every packet for its clients is now dropped until restart. Check for worker panics above.",
+                                worker_idx
+                            );
+                        } else {
+                            error!("Worker {} queue full, dropping messages (count in stats.total_queue_drops)", worker_idx);
+                        }
+                    }
+                    if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
+                        stats
+                            .total_worker_closed_drops
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        stats
+                            .total_queue_drops
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
             }
