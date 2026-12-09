@@ -1335,17 +1335,9 @@ async fn handle_udp_message(
         // the 1-3 padding bytes are NOT included in the length field. pion and
         // coturn clients pad, so accept trailing padding instead of strict
         // equality (which drops every padded message).
-        let padding = data.len().saturating_sub(4 + declared_len);
-        if padding > 3 {
-            warn!(
-                "UDP ChannelData length mismatch from {}: declared={} actual={}",
-                peer_addr,
-                declared_len,
-                data.len().saturating_sub(4)
-            );
+        let Some(payload) = udp_channeldata_payload(&data, declared_len, peer_addr) else {
             return None;
-        }
-        let payload = data.slice(4..4 + declared_len);
+        };
 
         // Resolve the bound peer for this channel, then route through
         // send_to_peer so UDP channel traffic takes the same-server
@@ -1461,6 +1453,42 @@ async fn handle_udp_message(
     }
 
     None
+}
+
+/// Demux a UDP datagram whose first two bytes fall in the ChannelData range
+/// (0x4000-0x7FFF) into its framed payload. Returns `None` when the frame is
+/// truncated, forged (declared length exceeding the datagram), or padded
+/// beyond RFC 5766 §11.4's 3-byte allowance.
+///
+/// The truncation check must use checked arithmetic: a `saturating_sub` here
+/// masks a forged header (declared_len far beyond the datagram saturates to
+/// padding=0) and lets the `slice` below panic, which kills the UDP worker
+/// task and takes the whole listener down (observed in the field as
+/// `range end out of bounds: 18003 <= 242`).
+pub fn udp_channeldata_payload(
+    data: &Bytes,
+    declared_len: usize,
+    peer_addr: SocketAddr,
+) -> Option<Bytes> {
+    let Some(trailing) = data.len().checked_sub(4 + declared_len) else {
+        warn!(
+            "UDP ChannelData truncated from {}: declared={} actual={}",
+            peer_addr,
+            declared_len,
+            data.len().saturating_sub(4)
+        );
+        return None;
+    };
+    if trailing > 3 {
+        warn!(
+            "UDP ChannelData length mismatch from {}: declared={} actual={}",
+            peer_addr,
+            declared_len,
+            data.len().saturating_sub(4)
+        );
+        return None;
+    }
+    Some(data.slice(4..4 + declared_len))
 }
 
 /// Record a handled STUN request in the metrics collector (when configured).
