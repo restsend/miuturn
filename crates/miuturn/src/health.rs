@@ -611,7 +611,10 @@ async fn reload_handler(jar: CookieJar, State(state): State<AppState>) -> Json<s
     if let Some(reload) = &state.log_reload {
         match reload(&config.log.log_level) {
             Ok(()) => applied.push("log_level".to_string()),
-            Err(e) => tracing::warn!("Log level reload failed: {}", e),
+            Err(e) => {
+                tracing::warn!("Log level reload failed: {}", e);
+                skipped.push("log_level".to_string());
+            }
         }
     }
 

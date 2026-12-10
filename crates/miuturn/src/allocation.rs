@@ -5,8 +5,8 @@ use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 /// Fast xorshift64 PRNG for port randomization.
@@ -94,6 +94,7 @@ impl std::fmt::Debug for AllocationRelay {
 
 #[derive(Debug, Clone)]
 pub struct Allocation {
+    client_is_tcp: Arc<AtomicBool>,
     pub id: [u8; 12],
     pub relayed_addr: SocketAddr,
     pub client_addr: SocketAddr,
@@ -135,6 +136,7 @@ impl Allocation {
         dst: SocketAddr,
     ) -> Self {
         Allocation {
+            client_is_tcp: Arc::new(AtomicBool::new(false)),
             id,
             relayed_addr,
             client_addr,
@@ -163,6 +165,7 @@ impl Allocation {
         permissions: Arc<RwLock<std::collections::HashSet<std::net::IpAddr>>>,
     ) -> Self {
         Allocation {
+            client_is_tcp: Arc::new(AtomicBool::new(false)),
             id,
             relayed_addr,
             client_addr,
@@ -415,6 +418,21 @@ impl PortAllocator {
 }
 
 /// Outcome of `AllocationTable::restore_pending` (restart restore).
+struct RestorePortReservation<'a> {
+    allocator: &'a PortAllocator,
+    port: u16,
+    retained: bool,
+}
+
+impl Drop for RestorePortReservation<'_> {
+    fn drop(&mut self) {
+        if !self.retained {
+            self.allocator.release(self.port);
+        }
+    }
+}
+
+/// Outcome of `AllocationTable::restore_pending` (restart restore).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RestoreSummary {
     /// Allocations re-attached with the same relay port.
@@ -427,10 +445,12 @@ pub struct RestoreSummary {
     pub channels_restored: usize,
     /// Channel bindings that expired while the server was down.
     pub channels_skipped_expired: usize,
+    /// Bindings whose allocation was not restored successfully.
+    pub channels_skipped_orphaned: usize,
 }
 
 pub struct AllocationTable {
-    pub(crate) allocations: RwLock<HashMap<SocketAddr, Arc<RwLock<Allocation>>>>,
+    pub(crate) allocations: Arc<RwLock<HashMap<SocketAddr, Arc<RwLock<Allocation>>>>>,
     /// Secondary index: client 5-tuple → allocation, for O(1) lookup on the
     /// hot path (ChannelData / Send Indication / Refresh / CreatePermission).
     /// Kept consistent with `allocations` by create/remove/cleanup and by the
@@ -448,6 +468,7 @@ pub struct AllocationTable {
     stats: Arc<ServerStats>,
     max_concurrent_allocations: Option<usize>,
     max_allocation_duration_secs: Option<u32>,
+    min_allocation_duration_secs: AtomicU32,
     _current_bandwidth_bytes_per_sec: AtomicUsize,
     _max_bandwidth_bytes_per_sec: Option<usize>,
     bandwidth_manager: Arc<crate::bandwidth::BandwidthManager>,
@@ -464,6 +485,7 @@ pub struct AllocationTable {
     /// UDP socket is bound (restart restore). Set via `set_pending_restore`,
     /// consumed once by `restore_pending` from `run_udp`.
     pending_restore: parking_lot::Mutex<Option<crate::persist::PendingRestore>>,
+    restore_lock: tokio::sync::Mutex<()>,
 }
 
 #[derive(Debug)]
@@ -595,7 +617,7 @@ impl AllocationTable {
     ) -> Self {
         // Default TURN port range: 49152-65535 (16384 ports)
         AllocationTable {
-            allocations: RwLock::new(HashMap::new()),
+            allocations: Arc::new(RwLock::new(HashMap::new())),
             by_client: RwLock::new(HashMap::new()),
             port_allocator: PortAllocator::new(49152, 65535),
             bind_addr,
@@ -605,6 +627,7 @@ impl AllocationTable {
             stats: Arc::new(ServerStats::default()),
             max_concurrent_allocations,
             max_allocation_duration_secs,
+            min_allocation_duration_secs: AtomicU32::new(0),
             _current_bandwidth_bytes_per_sec: AtomicUsize::new(0),
             _max_bandwidth_bytes_per_sec: max_bandwidth_bytes_per_sec,
             bandwidth_manager: Arc::new(crate::bandwidth::BandwidthManager::new(
@@ -614,6 +637,7 @@ impl AllocationTable {
             metrics: parking_lot::RwLock::new(None),
             enforce_peer_permissions: AtomicBool::new(false),
             pending_restore: parking_lot::Mutex::new(None),
+            restore_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -650,7 +674,7 @@ impl AllocationTable {
         max_bandwidth_bytes_per_sec: Option<usize>,
     ) -> Self {
         AllocationTable {
-            allocations: RwLock::new(HashMap::new()),
+            allocations: Arc::new(RwLock::new(HashMap::new())),
             by_client: RwLock::new(HashMap::new()),
             port_allocator: PortAllocator::new(min_port, max_port),
             bind_addr,
@@ -660,6 +684,7 @@ impl AllocationTable {
             stats: Arc::new(ServerStats::default()),
             max_concurrent_allocations,
             max_allocation_duration_secs,
+            min_allocation_duration_secs: AtomicU32::new(0),
             _current_bandwidth_bytes_per_sec: AtomicUsize::new(0),
             _max_bandwidth_bytes_per_sec: max_bandwidth_bytes_per_sec,
             bandwidth_manager: Arc::new(crate::bandwidth::BandwidthManager::new(
@@ -669,6 +694,7 @@ impl AllocationTable {
             metrics: parking_lot::RwLock::new(None),
             enforce_peer_permissions: AtomicBool::new(false),
             pending_restore: parking_lot::Mutex::new(None),
+            restore_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -704,7 +730,7 @@ impl AllocationTable {
         let mut out = Vec::with_capacity(allocations.len());
         for alloc in allocations.values() {
             let a = alloc.read();
-            if a.is_expired() || a.relay.is_none() {
+            if a.is_expired() || a.relay.is_none() || a.client_is_tcp.load(Ordering::Relaxed) {
                 continue;
             }
             out.push(crate::persist::PersistedAllocation {
@@ -754,15 +780,33 @@ impl AllocationTable {
     /// Called from `run_udp` once the main socket exists. Expired entries are
     /// skipped; entries whose relay port cannot be re-bound are dropped (the
     /// client re-allocates, same as a pre-persistence restart).
+    pub fn has_pending_restore(&self) -> bool {
+        self.pending_restore.lock().is_some()
+    }
+
     pub async fn restore_pending(&self, channel_table: &ChannelTable) -> RestoreSummary {
-        let pending = self.pending_restore.lock().take();
+        let sockets = self.main_socket.read().clone().into_iter()
+            .filter_map(|socket| socket.local_addr().ok().map(|addr| (addr, socket)))
+            .collect();
+        self.restore_pending_with_sockets(channel_table, &sockets).await
+    }
+
+    pub(crate) async fn restore_pending_with_sockets(
+        &self,
+        channel_table: &ChannelTable,
+        sockets: &HashMap<SocketAddr, Arc<UdpSocket>>,
+    ) -> RestoreSummary {
+        let _restore_guard = self.restore_lock.lock().await;
+        // Keep the queued snapshot visible until the entire restore finishes.
+        // Checkpoints must never publish an empty/partial replacement meanwhile.
+        let pending = self.pending_restore.lock().clone();
         let Some(pending) = pending else {
             return RestoreSummary::default();
         };
 
         let now_epoch = crate::persist::epoch_secs_now();
-        let main_socket = self.main_socket.read().clone();
         let mut summary = RestoreSummary::default();
+        let mut restored_owners = std::collections::HashSet::new();
 
         for saved in &pending.allocations {
             // Skip allocations that expired while the process was down.
@@ -777,6 +821,24 @@ impl AllocationTable {
                 continue;
             }
 
+            let client_socket = sockets.get(&saved.server_addr).cloned();
+            if client_socket.is_none() && saved.server_addr != saved.relayed_addr {
+                summary.failed += 1;
+                warn!(client = %saved.client_addr, listener = %saved.server_addr,
+                    "persist: original UDP listener is unavailable, dropping allocation");
+                continue;
+            }
+            // A cancelled earlier pass may already have published this owner.
+            // Reuse only the exact saved identity, never an unrelated allocation
+            // that happens to have reused its port.
+            if let Some(existing) = self.get_allocation(&saved.relayed_addr) {
+                let existing = existing.read();
+                if existing.id == saved.id && existing.client_addr == saved.client_addr
+                    && existing.five_tuple.1 == saved.server_addr && !existing.is_expired() {
+                    restored_owners.insert(saved.relayed_addr);
+                    continue;
+                }
+            }
             let port = saved.relayed_addr.port();
             if !self.port_allocator.mark_allocated(port) {
                 summary.failed += 1;
@@ -788,9 +850,11 @@ impl AllocationTable {
                 continue;
             }
 
+            let mut reservation = RestorePortReservation {
+                allocator: &self.port_allocator, port, retained: false,
+            };
             let relay_bind_addr = SocketAddr::V4(SocketAddrV4::new(self.bind_addr, port));
             let Some(relay_socket) = self.bind_restore_relay_socket(relay_bind_addr).await else {
-                self.port_allocator.release(port);
                 summary.failed += 1;
                 continue;
             };
@@ -802,12 +866,13 @@ impl AllocationTable {
 
             // Data Indications / ChannelData towards the client leave from the
             // main socket, mirroring `create_allocation_with_socket`.
-            let main = main_socket
-                .clone()
-                .unwrap_or_else(|| relay_socket.clone());
+            let main = client_socket.unwrap_or_else(|| relay_socket.clone());
+            let client_is_tcp = Arc::new(AtomicBool::new(false));
             let rx_pacer = Arc::new(DirectionPacer::new());
             let tx_pacer = Arc::new(DirectionPacer::new());
             let relay = spawn_allocation_task(
+                client_is_tcp.clone(),
+                Arc::downgrade(&self.allocations),
                 relay_socket.clone(),
                 main,
                 saved.client_addr,
@@ -824,6 +889,7 @@ impl AllocationTable {
             .await;
 
             let allocation = Allocation {
+                client_is_tcp,
                 id: saved.id,
                 relayed_addr: saved.relayed_addr,
                 client_addr: saved.client_addr,
@@ -852,12 +918,14 @@ impl AllocationTable {
             self.by_client
                 .write()
                 .insert(saved.client_addr, allocation);
+            reservation.retained = true;
             self.stats.active_allocations.fetch_add(1, Ordering::Relaxed);
             self.bandwidth_manager
                 .register_allocation(saved.relayed_addr, None);
             if let Some(metrics) = self.metrics() {
                 metrics.record_allocation();
             }
+            restored_owners.insert(saved.relayed_addr);
             summary.restored += 1;
             debug!(
                 client = %saved.client_addr,
@@ -868,13 +936,16 @@ impl AllocationTable {
         }
 
         for saved in &pending.channels {
-            if channel_table.restore_binding(saved, now_epoch) {
+            if !restored_owners.contains(&saved.relayed_addr) {
+                summary.channels_skipped_orphaned += 1;
+            } else if channel_table.restore_binding(saved, now_epoch) {
                 summary.channels_restored += 1;
             } else {
                 summary.channels_skipped_expired += 1;
             }
         }
 
+        self.pending_restore.lock().take();
         summary
     }
 
@@ -934,11 +1005,15 @@ impl AllocationTable {
 
     /// Compute the effective allocation lifetime per RFC 5766 §2.7/§6.
     ///
-    /// The client's requested LIFETIME is honoured; the server only clamps it
-    /// down to `max_allocation_duration_secs` when the request exceeds the
-    /// configured maximum (and never raises a short request up to the max). A
-    /// missing request defaults to 600s. A requested lifetime of 0 always means
-    /// "delete immediately" and is respected.
+    pub(crate) fn set_min_allocation_duration_secs(&self, minimum: Option<u32>) {
+        self.min_allocation_duration_secs.store(minimum.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    /// Compute the allocation lifetime, including the optional server floor.
+    ///
+    /// Without a floor, honour the client request up to the configured maximum.
+    /// A floor raises nonzero requests, but cannot override that maximum.
+    /// Missing requests default to 600s; zero always retains explicit deletion.
     ///
     /// Channel bindings are created with the server's maximum duration (see
     /// `ChannelTable::with_lifetime`) so they never expire before their owning
@@ -947,7 +1022,8 @@ impl AllocationTable {
         if requested == Some(0) {
             return 0;
         }
-        let lifetime = requested.unwrap_or(600);
+        let lifetime = requested.unwrap_or(600)
+            .max(self.min_allocation_duration_secs.load(Ordering::Relaxed));
         match self.max_allocation_duration_secs {
             Some(max) if lifetime > max => max,
             _ => lifetime,
@@ -974,6 +1050,17 @@ impl AllocationTable {
         requested_lifetime: Option<u32>,
         channel_table: &ChannelTable,
         recv_socket: Option<Arc<UdpSocket>>,
+    ) -> Result<Arc<RwLock<Allocation>>, Error> {
+        self.create_allocation_for_transport(client_addr, requested_lifetime, channel_table, recv_socket, false).await
+    }
+
+    pub(crate) async fn create_allocation_for_transport(
+        &self,
+        client_addr: SocketAddr,
+        requested_lifetime: Option<u32>,
+        channel_table: &ChannelTable,
+        recv_socket: Option<Arc<UdpSocket>>,
+        client_is_tcp: bool,
     ) -> Result<Arc<RwLock<Allocation>>, Error> {
         if let Some(max) = self.max_concurrent_allocations {
             let current = self.stats.active_allocations.load(Ordering::Relaxed) as usize;
@@ -1073,9 +1160,20 @@ impl AllocationTable {
         let main_socket = recv_socket
             .or_else(|| self.main_socket.read().clone())
             .unwrap_or_else(|| relay_socket.clone());
-        let rx_pacer = Arc::new(DirectionPacer::new());
-        let tx_pacer = Arc::new(DirectionPacer::new());
+        let mut allocation = Allocation::new(
+            id,
+            relayed_addr,
+            client_addr,
+            lifetime,
+            client_addr,
+            main_socket.local_addr()?,
+        );
+        allocation.client_is_tcp.store(client_is_tcp, Ordering::Relaxed);
+        allocation.permissions = permissions.clone();
+        let rx_pacer = allocation.rx_pacer.clone();
         let relay = spawn_allocation_task(
+            allocation.client_is_tcp.clone(),
+            Arc::downgrade(&self.allocations),
             relay_socket.clone(),
             main_socket, // Use main socket for sending Data Indication
             client_addr,
@@ -1091,18 +1189,7 @@ impl AllocationTable {
         )
         .await;
 
-        let mut allocation = Allocation::with_relay(
-            id,
-            relayed_addr,
-            client_addr,
-            lifetime,
-            client_addr,
-            relayed_addr,
-            relay,
-            permissions,
-        );
-        allocation.rx_pacer = rx_pacer;
-        allocation.tx_pacer = tx_pacer;
+        allocation.relay = Some(relay);
         let allocation = Arc::new(RwLock::new(allocation));
 
         // Insert into both maps. Lock order is always `allocations` then
@@ -1401,9 +1488,11 @@ impl AllocationTable {
                 }
             };
             let a = alloc.read();
-            let permission_count = a.permissions.read().len();
-            // Check permission
-            if !a.permissions.read().contains(&peer.ip()) {
+            let (permitted, permission_count) = {
+                let permissions = a.permissions.read();
+                (permissions.contains(&peer.ip()), permissions.len())
+            };
+            if !permitted {
                 debug!(
                     %client_addr,
                     %peer,
@@ -1415,61 +1504,36 @@ impl AllocationTable {
                 return None;
             }
 
-            let mut out: Option<Route> = None;
+            let relayed_addr = a.relayed_addr;
+            let sender_bytes = a.bytes_forwarded.clone();
+            let sender_msgs = a.messages_forwarded.clone();
+            let pacer = a.tx_pacer.clone();
+            let socket = a.relay.as_ref().map(|relay| relay.socket.clone());
+            // Release the source guard before looking up the destination.
+            // The destination can be the source allocation itself.
+            drop(a);
 
-            // Same-server short-circuit: when the destination is another
-            // allocation's advertised relayed address on THIS server, deliver
-            // internally. Hairpinning the packet out through the external NAT
-            // rewrites the source to the host's interface IP, which the peer's
-            // client never permissioned — the packet gets dropped on arrival
-            // and the relay path becomes one-way (field case a1368cfd: two
-            // same-server relayed candidates nominated, DTLS starved). The
-            // source presented to the peer allocation is our ADVERTISED
-            // relayed address, so its permission check matches exactly.
-            if let Some(target_alloc) = self.allocations.read().get(&peer) {
-                let target = target_alloc.read();
-                if let Some(ref relay) = target.relay {
-                    out = Some(Route::Internal {
-                        target_tx: relay.tx.clone(),
-                        from_relayed: a.relayed_addr,
-                        sender_bytes: a.bytes_forwarded.clone(),
-                        sender_msgs: a.messages_forwarded.clone(),
-                        pacer: a.tx_pacer.clone(),
-                    });
-                } else {
-                    debug!(
-                        %client_addr,
-                        %peer,
-                        "target allocation on this server has no active relay; falling back to external send"
-                    );
-                }
+            let target = self.allocations.read().get(&peer).cloned();
+            if let Some(target) = target
+                && let Some(relay) = target.read().relay.as_ref()
+            {
+                Some(Route::Internal {
+                    target_tx: relay.tx.clone(),
+                    from_relayed: relayed_addr,
+                    sender_bytes,
+                    sender_msgs,
+                    pacer,
+                })
+            } else {
+                socket.map(|socket| Route::External {
+                    socket,
+                    relayed_addr,
+                    permission_count,
+                    bytes_fwd: sender_bytes,
+                    msgs_fwd: sender_msgs,
+                    pacer,
+                })
             }
-
-            if out.is_none() {
-                // Clone the socket Arc so we can send after releasing the lock.
-                out = match a.relay {
-                    Some(ref relay) => Some(Route::External {
-                        socket: relay.socket.clone(),
-                        relayed_addr: a.relayed_addr,
-                        permission_count,
-                        bytes_fwd: a.bytes_forwarded.clone(),
-                        msgs_fwd: a.messages_forwarded.clone(),
-                        pacer: a.tx_pacer.clone(),
-                    }),
-                    None => {
-                        debug!(
-                            %client_addr,
-                            %peer,
-                            relayed_addr = %a.relayed_addr,
-                            permission_count,
-                            payload_len = data.len(),
-                            "dropping relay packet because allocation has no active relay socket"
-                        );
-                        None
-                    }
-                };
-            }
-            out
         };
         match route {
             Some(Route::Internal {
@@ -1827,7 +1891,7 @@ fn normalize_peer_addr_for_client(
     // External peer traffic must keep the original source address so
     // CreatePermission / ChannelBind matching remains correct.
     let from_this_host = match peer_addr.ip() {
-        std::net::IpAddr::V4(v4) => v4 == relay_bind_addr.ip() || local_ips.contains(&v4),
+        std::net::IpAddr::V4(v4) => v4 == relay_bind_addr.ip() || v4.is_loopback() || local_ips.contains(&v4),
         std::net::IpAddr::V6(_) => false,
     };
     if from_this_host && peer_addr.ip() != relayed_addr.ip() {
@@ -1906,6 +1970,8 @@ async fn timed_send(
 /// This eliminates lock contention by giving each allocation its own processing loop
 #[allow(clippy::too_many_arguments)] // internal plumbing; parameter set mirrors the relay task's context
 async fn spawn_allocation_task(
+    client_is_tcp: Arc<AtomicBool>,
+    allocations: Weak<RwLock<HashMap<SocketAddr, Arc<RwLock<Allocation>>>>>,
     socket: Arc<UdpSocket>,
     main_socket: Arc<UdpSocket>, // Main socket for sending Data Indication / ChannelData to client
     mut client_addr: SocketAddr,
@@ -1925,7 +1991,8 @@ async fn spawn_allocation_task(
     let main_socket_clone = main_socket.clone();
 
     let task_handle = tokio::spawn(async move {
-        let mut buf = vec![0u8; 65536];
+        const CHANNEL_HEADER_LEN: usize = 4;
+        let mut buf = vec![0u8; CHANNEL_HEADER_LEN + 65536];
         // Reusable scratch buffer for building ChannelData frames (B3: avoids
         // one heap allocation per relayed packet; grows to max seen size).
         let mut channel_scratch = bytes::BytesMut::with_capacity(2048);
@@ -1941,7 +2008,7 @@ async fn spawn_allocation_task(
         loop {
             tokio::select! {
                 // Handle incoming peer data on the relay socket
-                result = socket_clone.recv_from(&mut buf) => {
+                result = socket_clone.recv_from(&mut buf[CHANNEL_HEADER_LEN..]) => {
                     match result {
                         Ok((len, peer_addr)) => {
                             // Reset error counter on success
@@ -1964,12 +2031,29 @@ async fn spawn_allocation_task(
                             // and the XOR-PEER-ADDRESS delivered to the client —
                             // must use the normalized (advertised) form in both
                             // lenient and strict modes.
-                            let effective_peer = normalize_peer_addr_for_client(
+                            let normalized_peer = normalize_peer_addr_for_client(
                                 peer_addr,
                                 relay_bind_addr,
                                 relayed_addr,
                                 &local_ips,
                             );
+                            // Only a live local TURN allocation owns this advertised
+                            // source. Ordinary local media processes keep their identity.
+                            let source = if normalized_peer != peer_addr {
+                                allocations.upgrade().and_then(|index| {
+                                    let source = index.read().get(&normalized_peer).cloned();
+                                    source
+                                })
+                            } else {
+                                None
+                            };
+                            let known_relay = source.is_some_and(|source| {
+                                let source = source.read();
+                                source.relay.as_ref()
+                                    .and_then(|relay| relay.socket.local_addr().ok())
+                                    .is_some_and(|bind| bind.ip().is_unspecified() || bind.ip() == peer_addr.ip())
+                            });
+                            let effective_peer = if known_relay { normalized_peer } else { peer_addr };
                             // RFC 5766 §10 enforcement is opt-in (default off) for
                             // backwards compatibility with clients that only create
                             // permissions for private/host peer addresses while
@@ -2017,21 +2101,17 @@ async fn spawn_allocation_task(
                                 );
 
                             if let Some(ch_num) = channel_num {
-                                // Send as ChannelData (single scratch buffer, no per-packet alloc)
-                                use bytes::BufMut;
-                                channel_scratch.clear();
-                                channel_scratch.reserve(4 + len);
-                                channel_scratch.put_u16(ch_num);
-                                channel_scratch.put_u16(len as u16);
-                                channel_scratch.put_slice(&buf[..len]);
+                                buf[..2].copy_from_slice(&ch_num.to_be_bytes());
+                                buf[2..CHANNEL_HEADER_LEN].copy_from_slice(&(len as u16).to_be_bytes());
+                                let frame = &buf[..CHANNEL_HEADER_LEN + len];
 
                                 if let Some(ref tx) = tcp_client_tx {
-                                    let framed = frame_channel_data_for_tcp(&channel_scratch);
+                                    let framed = frame_channel_data_for_tcp(frame);
                                     if let Err(e) = tx.try_send(framed) {
                                         warn!(%client_addr, "TCP forward to client failed: {}", e);
                                     }
                                 } else if let Err(e) =
-                                    timed_send(&main_socket_clone, &channel_scratch, &client_addr, "client(main)").await
+                                    timed_send(&main_socket_clone, frame, &client_addr, "client(main)").await
                                 {
                                     warn!(
                                         %client_addr,
@@ -2044,7 +2124,8 @@ async fn spawn_allocation_task(
                                 }
                             } else {
                                 // Send as Data Indication
-                                let indication = build_data_indication(effective_peer, &buf[..len]);
+                                let payload = &buf[CHANNEL_HEADER_LEN..CHANNEL_HEADER_LEN + len];
+                                let indication = build_data_indication(effective_peer, payload);
                                 if let Some(ref tx) = tcp_client_tx {
                                     let framed = frame_for_tcp(&indication);
                                     if let Err(e) = tx.try_send(framed) {
@@ -2149,7 +2230,7 @@ async fn spawn_allocation_task(
                             // the permission check and XOR-PEER-ADDRESS match
                             // what an external (hairpinned) packet would look
                             // like after normalization.
-                            if !permissions.read().contains(&from_relayed.ip()) {
+                            if enforce_peer_permissions && !permissions.read().contains(&from_relayed.ip()) {
                                 debug!(
                                     %client_addr,
                                     peer = %from_relayed,
@@ -2235,6 +2316,7 @@ async fn spawn_allocation_task(
                             }
                         }
                         AllocationMessage::SetClientTx { tx } => {
+                            client_is_tcp.store(true, Ordering::Relaxed);
                             debug!(%client_addr, "relay task received TCP client channel");
                             tcp_client_tx = Some(tx);
                         }
@@ -2314,7 +2396,7 @@ pub struct ChannelBinding {
     /// pacing ring uses). Stored as an atomic so the media hot path (`touch`)
     /// needs only a shared read lock on the table; `ChannelTable::refresh_binding*`
     /// no longer take a write lock per packet.
-    last_touch_ms: AtomicU64,
+    last_touch_ms: AtomicI64,
 }
 
 /// The two indexes must describe exactly the same set of bindings. They are
@@ -2339,7 +2421,7 @@ impl Clone for ChannelBinding {
             peer_addr: self.peer_addr,
             relayed_addr: self.relayed_addr,
             lifetime: self.lifetime,
-            last_touch_ms: AtomicU64::new(self.last_touch_ms.load(Ordering::Relaxed)),
+            last_touch_ms: AtomicI64::new(self.last_touch_ms.load(Ordering::Relaxed)),
         }
     }
 }
@@ -2356,7 +2438,7 @@ impl ChannelBinding {
             peer_addr,
             relayed_addr,
             lifetime,
-            last_touch_ms: AtomicU64::new(monotonic_ms()),
+            last_touch_ms: AtomicI64::new(monotonic_ms() as i64),
         }
     }
 
@@ -2365,12 +2447,17 @@ impl ChannelBinding {
     }
 
     fn is_expired_at(&self, now_ms: u64) -> bool {
-        now_ms.saturating_sub(self.last_touch_ms.load(Ordering::Relaxed))
-            > self.lifetime.as_millis() as u64
+        self.activity_age_ms(now_ms) > self.lifetime.as_millis() as u64
+    }
+
+    fn activity_age_ms(&self, now_ms: u64) -> u64 {
+        (now_ms as i64)
+            .saturating_sub(self.last_touch_ms.load(Ordering::Relaxed))
+            .max(0) as u64
     }
 
     pub fn remaining_lifetime(&self) -> u32 {
-        let elapsed = monotonic_ms().saturating_sub(self.last_touch_ms.load(Ordering::Relaxed));
+        let elapsed = self.activity_age_ms(monotonic_ms());
         let lifetime_ms = self.lifetime.as_millis() as u64;
         if elapsed >= lifetime_ms {
             return 0;
@@ -2386,17 +2473,16 @@ impl ChannelBinding {
     fn touch_at(&self, now_ms: u64) {
         // `fetch_max` keeps a concurrent older timestamp from moving the
         // activity mark backwards.
-        self.last_touch_ms.fetch_max(now_ms, Ordering::Relaxed);
+        self.last_touch_ms.fetch_max(now_ms as i64, Ordering::Relaxed);
     }
 
     pub fn last_touch_ms(&self) -> u64 {
-        self.last_touch_ms.load(Ordering::Relaxed)
+        self.last_touch_ms.load(Ordering::Relaxed).max(0) as u64
     }
 
     /// Unix seconds of the last activity, for persistence snapshots.
     pub fn last_touch_epoch_secs(&self) -> u64 {
-        let age_secs =
-            monotonic_ms().saturating_sub(self.last_touch_ms.load(Ordering::Relaxed)) / 1000;
+        let age_secs = self.activity_age_ms(monotonic_ms()) / 1000;
         crate::persist::epoch_secs_now().saturating_sub(age_secs)
     }
 }
@@ -2409,6 +2495,10 @@ impl ChannelTable {
             next_channel: Arc::new(std::sync::atomic::AtomicU16::new(0x4000)),
             default_lifetime: Duration::from_secs(600),
         }
+    }
+
+    pub(crate) fn set_lifetime_floor(&mut self, minimum: Duration) {
+        self.default_lifetime = self.default_lifetime.max(minimum);
     }
 
     /// Build a ChannelTable whose bindings use `default_lifetime` instead of
@@ -2640,7 +2730,11 @@ impl ChannelTable {
             peer_addr: saved.peer_addr,
             relayed_addr: saved.relayed_addr,
             lifetime: Duration::from_secs(saved.lifetime_secs),
-            last_touch_ms: AtomicU64::new(monotonic_ms().saturating_sub(age.saturating_mul(1000))),
+            // A saved binding was last touched before this process started.
+            // Keep the negative monotonic timestamp so restoration cannot extend it.
+            last_touch_ms: AtomicI64::new((monotonic_ms() as i64).saturating_sub(
+                i64::try_from(age.saturating_mul(1000)).unwrap_or(i64::MAX),
+            )),
         });
 
         // Lock order is always `channels` then `by_peer` (same as `bind`).
@@ -2698,8 +2792,14 @@ impl ChannelTable {
         let mut channels = self.channels.write();
         let mut by_peer = self.by_peer.write();
         let initial_count = channels.len();
-        channels.retain(|_, binding| !binding.is_expired());
-        by_peer.retain(|_, binding| !binding.is_expired());
+        let now_ms = monotonic_ms();
+        channels.retain(|_, binding| {
+            if binding.is_expired_at(now_ms) {
+                by_peer.remove(&(binding.relayed_addr, binding.peer_addr));
+                return false;
+            }
+            true
+        });
         debug_assert_indexes_consistent(&channels, &by_peer);
         initial_count.saturating_sub(channels.len())
     }

@@ -1631,4 +1631,49 @@ checkpoint_interval_secs = 1
         let _ = child2.kill();
         let _ = child2.wait();
     }
+
+    #[tokio::test]
+    async fn review_binary_restore_keeps_each_udp_listener() {
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let env = write_config(57600, 57631);
+        let mut second_port = free_udp_port();
+        while second_port == env.listen_port { second_port = free_udp_port(); }
+        let config = std::fs::read_to_string(&env.config_path).unwrap();
+        std::fs::write(&env.config_path, config.replacen("[auth]", &format!(
+            "[[server.listening]]\nprotocol = \"udp\"\naddress = \"127.0.0.1:{second_port}\"\n\n[auth]"
+        ), 1)).unwrap();
+        let addresses: [SocketAddr; 2] = [
+            format!("127.0.0.1:{}", env.listen_port).parse().unwrap(),
+            format!("127.0.0.1:{second_port}").parse().unwrap(),
+        ];
+        let clients = [UdpSocket::bind("127.0.0.1:0").await.unwrap(), UdpSocket::bind("127.0.0.1:0").await.unwrap()];
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut first = ChildGuard(spawn_server(&env));
+        let mut relays = Vec::new();
+        for i in 0..2 {
+            wait_until_ready(&clients[i], addresses[i]).await;
+            relays.push(allocate(&clients[i], addresses[i]).await);
+            create_permission(&clients[i], addresses[i], peer.local_addr().unwrap()).await;
+        }
+        unsafe { libc::kill(first.0.id() as i32, libc::SIGTERM); }
+        assert!(first.0.wait().unwrap().success());
+        let mut second = ChildGuard(spawn_server(&env));
+        for i in 0..2 {
+            wait_until_ready(&clients[i], addresses[i]).await;
+            peer.send_to(b"restored", relays[i]).await.unwrap();
+            let mut buf = [0; 1024];
+            let (_, source) = timeout(Duration::from_secs(2), clients[i].recv_from(&mut buf))
+                .await.expect("restored session must deliver media").unwrap();
+            assert_eq!(source, addresses[i], "restored media must retain its original TURN listener");
+        }
+        unsafe { libc::kill(second.0.id() as i32, libc::SIGTERM); }
+        assert!(second.0.wait().unwrap().success());
+    }
+
 }

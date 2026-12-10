@@ -628,8 +628,8 @@ mod relay_data_path_tests {
         let table = dummy_table();
         let channel_table = ChannelTable::new();
         let client: SocketAddr = make_addr("192.168.1.1", 50001);
-        // Use an IP that is NOT routable from loopback — send_to WILL fail
-        let unreachable_peer: SocketAddr = make_addr("10.255.255.254", 9999);
+        // An IPv6 destination on the IPv4 relay socket fails regardless of routes.
+        let unreachable_peer: SocketAddr = "[::1]:9999".parse().unwrap();
 
         let alloc = table
             .create_allocation(client, Some(600), &channel_table)
@@ -1216,7 +1216,7 @@ mod relay_data_path_tests {
     async fn test_hairpin_local_source_normalized_before_permission_check() {
         let table = AllocationTable::with_port_range_and_bind_addr(
             Ipv4Addr::new(198, 51, 100, 10), // TEST-NET-2 VIP: not assigned to this machine
-            Ipv4Addr::UNSPECIFIED,           // relay_bind 0.0.0.0 (field config)
+            Ipv4Addr::UNSPECIFIED,           // Wildcard relay source chooses the local route
             "test".to_string(),
             56000,
             56999,
@@ -1224,6 +1224,7 @@ mod relay_data_path_tests {
             None,
             None,
         );
+        table.set_enforce_peer_permissions(true);
         let channel_table = ChannelTable::new();
 
         let client_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -1242,20 +1243,18 @@ mod relay_data_path_tests {
 
         // The client permissioned the peer's ADVERTISED relay address only —
         // it cannot know the TURN host's internal address.
-        let peer_advertised: SocketAddr = format!("198.51.100.10:{}", relayed.port() + 1)
-            .parse()
-            .unwrap();
+        let peer_client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_allocation = table.create_allocation(
+            peer_client.local_addr().unwrap(), Some(600), &channel_table,
+        ).await.unwrap();
+        let peer_advertised = peer_allocation.read().relayed_addr;
         assert!(table.add_permissions(&client_addr, &[peer_advertised]));
 
-        // Simulate the NAT-hairpinned packet: source = this machine's real
-        // interface IP (never permissioned), destination = our relay socket.
-        let real_ip = detect_local_ipv4s()
-            .into_iter()
-            .next()
-            .expect("test host must have a non-loopback IPv4 interface");
-        let hairpin = UdpSocket::bind((real_ip, 0)).await.unwrap();
+        // Inject through the real source allocation's UDP socket. The local
+        // route uses loopback, but the source port is owned by that allocation.
+        let hairpin = peer_allocation.read().relay.as_ref().unwrap().socket.clone();
         let hairpin_addr = hairpin.local_addr().unwrap();
-        assert_eq!(hairpin_addr.ip(), real_ip);
+        let real_ip = Ipv4Addr::LOCALHOST;
         hairpin
             .send_to(b"hairpin-dtls", &SocketAddr::from(([127, 0, 0, 1], relayed.port())))
             .await
@@ -1670,6 +1669,22 @@ mod persistence_tests {
     }
 
     #[test]
+    fn restored_channel_retains_remaining_lifetime() {
+        let channels = ChannelTable::new();
+        let now = epoch_secs_now();
+        let saved = crate::persist::PersistedChannel {
+            channel_id: 0x4000,
+            peer_addr: "127.0.0.1:46001".parse().unwrap(),
+            relayed_addr: "127.0.0.1:46000".parse().unwrap(),
+            created_at_epoch: now - 500,
+            lifetime_secs: 600,
+        };
+        assert!(channels.restore_binding(&saved, now));
+        let binding = channels.get_by_channel(saved.relayed_addr, saved.channel_id).unwrap();
+        assert!((99..=100).contains(&binding.remaining_lifetime()));
+    }
+
+    #[test]
     fn test_instant_from_epoch_reconstructs_expiry_clock() {
         // A session refreshed 100s ago with a 600s lifetime must still be
         // live after restore, and must expire in ~500s.
@@ -1745,5 +1760,103 @@ mod persistence_tests {
             table.pacing_snapshot(now + 100).is_empty(),
             "pacing state outlived its allocation"
         );
+    }
+}
+
+#[cfg(test)]
+mod review_regressions {
+    use crate::allocation::*;
+    use std::net::{Ipv4Addr, SocketAddr};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::time::Duration;
+    use tokio::net::UdpSocket;
+    use tokio::time::timeout;
+
+    fn table(external: Ipv4Addr) -> AllocationTable {
+        static NEXT: AtomicU16 = AtomicU16::new(60000);
+        let start = NEXT.fetch_add(16, Ordering::Relaxed);
+        AllocationTable::with_port_range_and_bind_addr(
+            external, Ipv4Addr::LOCALHOST, "review".into(), start, start + 15,
+            None, None, None,
+        )
+    }
+
+    async fn receive(socket: &UdpSocket) -> Vec<u8> {
+        let mut buf = vec![0; 2048];
+        let (len, _) = timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+            .await.expect("relay packet must arrive").unwrap();
+        buf.truncate(len);
+        buf
+    }
+
+    #[tokio::test]
+    async fn review_ordinary_local_peer_keeps_channel_identity() {
+        let table = table(Ipv4Addr::new(198, 51, 100, 31));
+        table.set_enforce_peer_permissions(true);
+        let channels = ChannelTable::new();
+        let main = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        table.set_main_socket(main);
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let allocation = table.create_allocation(client.local_addr().unwrap(), None, &channels).await.unwrap();
+        let relay = allocation.read().relayed_addr;
+        assert!(table.add_permissions(&client.local_addr().unwrap(), &[peer.local_addr().unwrap()]));
+        channels.bind(0x4001, peer.local_addr().unwrap(), relay).unwrap();
+        peer.send_to(b"host", SocketAddr::from((Ipv4Addr::LOCALHOST, relay.port()))).await.unwrap();
+        let packet = receive(&client).await;
+        assert_eq!(&packet[..4], &[0x40, 0x01, 0, 4]);
+        assert_eq!(&packet[4..], b"host");
+        table.remove_allocation(&relay, Some(&channels));
+    }
+
+    #[tokio::test]
+    async fn review_same_port_on_another_interface_is_not_a_relay() {
+        let Some(host_ip) = detect_local_ipv4s().into_iter().next() else {
+            // A second-interface collision cannot occur on a loopback-only host.
+            return;
+        };
+        let table = table(Ipv4Addr::new(198, 51, 100, 31));
+        table.set_enforce_peer_permissions(true);
+        let channels = ChannelTable::new();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let source = table.create_allocation("127.0.0.1:45100".parse().unwrap(), None, &channels).await.unwrap();
+        let target = table.create_allocation(client.local_addr().unwrap(), None, &channels).await.unwrap();
+        let source_relay = source.read().relayed_addr;
+        let target_relay = target.read().relayed_addr;
+        let ordinary_peer = UdpSocket::bind((host_ip, source_relay.port())).await.unwrap();
+        let ordinary_addr = ordinary_peer.local_addr().unwrap();
+        table.add_permissions(&client.local_addr().unwrap(), &[ordinary_addr]);
+        channels.bind(0x4001, ordinary_addr, target_relay).unwrap();
+        ordinary_peer.send_to(b"host", SocketAddr::from((Ipv4Addr::LOCALHOST, target_relay.port()))).await.unwrap();
+        assert_eq!(&receive(&client).await[..4], &[0x40, 1, 0, 4]);
+        table.remove_allocation(&source_relay, Some(&channels));
+        table.remove_allocation(&target_relay, Some(&channels));
+    }
+
+    #[tokio::test]
+    async fn review_internal_delivery_honors_lenient_receiver() {
+        for strict in [false, true] {
+            let table = table(Ipv4Addr::LOCALHOST);
+            table.set_enforce_peer_permissions(strict);
+            let channels = ChannelTable::new();
+            let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let aa = table.create_allocation(a.local_addr().unwrap(), None, &channels).await.unwrap();
+            let ab = table.create_allocation(b.local_addr().unwrap(), None, &channels).await.unwrap();
+            let ra = aa.read().relayed_addr;
+            let rb = ab.read().relayed_addr;
+            table.add_permissions(&a.local_addr().unwrap(), &[rb]);
+            table.send_to_peer(&a.local_addr().unwrap(), rb, b"one-way").await.unwrap();
+            if strict {
+                let mut buf = [0; 128];
+                assert!(timeout(Duration::from_millis(80), b.recv_from(&mut buf)).await.is_err());
+            } else {
+                let packet = receive(&b).await;
+                assert!(packet.windows(7).any(|part| part == b"one-way"));
+            }
+            table.remove_allocation(&ra, Some(&channels));
+            table.remove_allocation(&rb, Some(&channels));
+        }
     }
 }

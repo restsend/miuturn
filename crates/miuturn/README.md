@@ -458,6 +458,11 @@ in-memory sessions (pre-0.3 behavior).
 
 ### Restore semantics
 
+State format v2 stores the original UDP listener and excludes TCP
+allocations. On upgrade, the server keeps the v1 snapshot aside because
+the old format cannot reliably identify the listener or the transport.
+Clients re-establish their allocations once at this upgrade boundary.
+
 On startup, if the state file exists **and** the config fingerprint matches
 (listeners, relay port range, external IP, realm, max allocation duration),
 sessions are re-attached with their original relay ports before the UDP
@@ -602,3 +607,13 @@ scripts/coverage.sh external   # 插桩服务端，跑 Go e2e + turn_cli + HTTP�
 ## License
 
 MIT License - Powered by [miuda.ai](https://miuda.ai)
+
+
+### Minimum allocation lifetime
+
+`server.min_allocation_duration_secs` optionally raises nonzero Allocate
+and Refresh requests to a configured floor. Zero still releases the
+allocation. The floor must fit under the configured maximum and does not
+override the authentication token's `cap` policy. It is disabled by default.
+A longer floor can help clients with unreliable renewal, at the cost of
+holding relay ports longer after a client disappears.

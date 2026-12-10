@@ -208,6 +208,10 @@ impl AuthManager {
         self
     }
 
+    pub(crate) fn uses_secret_credentials(&self) -> bool {
+        self.secret_credentials.is_some()
+    }
+
     /// Resolve a TURN password using shared-secret mode or stored-user mode.
     /// Shared-secret mode never falls back to stored passwords.
     pub fn get_user_password(&self, username: &str) -> Option<String> {

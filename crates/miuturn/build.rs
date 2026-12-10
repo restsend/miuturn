@@ -8,6 +8,7 @@
 //! in the cnb docker build), so the timestamp is derived directly from the
 //! system clock using the civil-from-days algorithm (Howard Hinnant).
 
+use std::path::Path;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,21 +37,54 @@ fn main() {
     let ts = format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}Z");
     println!("cargo:rustc-env=MIUTURN_BUILD_TIME={ts}");
 
-    // Commit hash of the built source. Requires .git in the build context
-    // (Dockerfile COPYs it); "unknown" means the checkout was shallow or the
-    // context lacked .git.
-    let git_hash = Command::new("git")
-        .args(["rev-parse", "--short", "HEAD"])
+    // Watch the build inputs as well as Git metadata: a reused target directory
+    // must describe the source and commit actually compiled on this invocation.
+    for path in ["build.rs", "src", "static", "Cargo.toml", "Cargo.lock", "../../Cargo.toml", "../../Cargo.lock"] {
+        if Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+
+    // Resolve paths through Git so .git files and shared worktree refs work too.
+    // Watching refs also catches creation of a loose ref after it was packed.
+    for name in ["HEAD", "refs", "packed-refs", "index"] {
+        watch_git_path(name);
+    }
+    if let Some(reference) = git_output(&["symbolic-ref", "-q", "HEAD"]) {
+        watch_git_path(&reference);
+    }
+
+    let mut git_hash =
+        git_output(&["rev-parse", "--short", "HEAD"]).unwrap_or_else(|| "unknown".to_string());
+    if git_hash != "unknown"
+        && git_output(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
+        .is_some_and(|status| !status.is_empty())
+    {
+        git_hash.push_str("-dirty");
+    }
+    println!("cargo:rustc-env=MIUTURN_BUILD_GIT={git_hash}");
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    Command::new("git")
+        .args(args)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_else(|| "unknown".to_string());
-    println!("cargo:rustc-env=MIUTURN_BUILD_GIT={git_hash}");
+}
 
-    println!("cargo:rerun-if-changed=build.rs");
-    // Static pages are embedded via include_str!; track them so HTML edits
-    // actually trigger a rebuild.
-    println!("cargo:rerun-if-changed=static");
+fn watch_git_path(name: &str) {
+    if let Some(path) = git_output(&["rev-parse", "--git-path", name]) {
+        // Missing paths would force Cargo to rerun on every unchanged build.
+        if Path::new(&path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
 }

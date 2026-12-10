@@ -13,15 +13,17 @@
 //! The spec may also be an environment-variable reference such as `"$IP_URL"`
 //! or `"${IP_URL}"`, expanded once at startup.
 //!
-//! This is intentionally a tiny HTTP/1.1 client (one GET per process start)
-//! rather than a full HTTP stack: no redirects, no keep-alive, no chunk
-//! decoding (an IP literal in a chunked body is still found by the scan).
+//! Startup discovery makes one HTTP/1.1 GET without following redirects.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::Bytes;
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper::{Request, client::conn::http1, header};
+use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 
 /// Total time budget for one discovery request (DNS + connect + TLS + body).
@@ -36,9 +38,7 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// `spec` is an `http://` / `https://` URL, a literal IPv4 address, or an
 /// environment-variable reference (`"$NAME"` / `"${NAME}"`) whose value is one
 /// of those. The first IPv4 literal in the response body is returned. Errors
-/// are human-readable; callers are expected to log them and fall back to
-/// `server.external_ip` so a transient network failure never keeps the TURN
-/// server from starting.
+/// are human-readable; startup will fall back to the configured static address.
 pub async fn resolve(spec: &str) -> Result<Ipv4Addr, String> {
     resolve_with_env(spec, |name| std::env::var(name).ok()).await
 }
@@ -55,7 +55,11 @@ async fn resolve_with_env(
 
     // Allow pinning a literal IP in the same field for symmetry.
     if let Ok(ip) = spec.parse::<Ipv4Addr>() {
-        return Ok(ip);
+        return if ip.is_unspecified() {
+            Err("auto_external_ip must not be 0.0.0.0".to_string())
+        } else {
+            Ok(ip)
+        };
     }
 
     let url = Url::parse(spec)?;
@@ -235,18 +239,13 @@ async fn fetch(url: &Url) -> Result<String, String> {
                 return if url.tls {
                     fetch_tls(stream, url).await
                 } else {
-                    fetch_plain(stream, url).await
+                    fetch_http(stream, url).await
                 };
             }
             Err(e) => last_err = Some(format!("connecting to {addr}: {e}")),
         }
     }
     Err(last_err.unwrap_or_else(|| "no address to connect to".to_string()))
-}
-
-async fn fetch_plain(mut stream: TcpStream, url: &Url) -> Result<String, String> {
-    send_request(&mut stream, url).await?;
-    read_response(&mut stream).await
 }
 
 async fn fetch_tls(stream: TcpStream, url: &Url) -> Result<String, String> {
@@ -262,115 +261,72 @@ async fn fetch_tls(stream: TcpStream, url: &Url) -> Result<String, String> {
             .map_err(|e| format!("invalid TLS server name {:?}: {e}", url.host))?,
     };
 
-    let mut stream = connector
+    let stream = connector
         .connect(server_name, stream)
         .await
         .map_err(|e| format!("TLS handshake with {} failed: {e}", url.host))?;
-    send_request(&mut stream, url).await?;
-    read_response(&mut stream).await
+    fetch_http(stream, url).await
 }
 
-async fn send_request<S: tokio::io::AsyncWrite + Unpin>(
-    stream: &mut S,
+async fn fetch_http<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: S,
     url: &Url,
-) -> Result<(), String> {
-    let request = format!(
-        "GET {} HTTP/1.1\r\n\
-         Host: {}\r\n\
-         User-Agent: miuturn/{}\r\n\
-         Accept: */*\r\n\
-         Connection: close\r\n\
-         \r\n",
-        url.path,
-        url.host_header(),
-        env!("CARGO_PKG_VERSION"),
-    );
-    stream
-        .write_all(request.as_bytes())
+) -> Result<String, String> {
+    let request = Request::get(&url.path)
+        .header(header::HOST, url.host_header())
+        .header(
+            header::USER_AGENT,
+            concat!("miuturn/", env!("CARGO_PKG_VERSION")),
+        )
+        .header(header::ACCEPT, "*/*")
+        .header(header::CONNECTION, "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(|err| format!("building request: {err}"))?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
         .await
-        .map_err(|e| format!("sending request: {e}"))
-}
+        .map_err(|err| format!("opening HTTP connection: {err}"))?;
 
-async fn read_response<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Result<String, String> {
-    let mut raw = Vec::new();
-    let mut buf = [0u8; 4096];
-    loop {
-        let n = stream
-            .read(&mut buf)
+    let read = async move {
+        let response = sender
+            .send_request(request)
             .await
-            .map_err(|e| format!("reading response: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        raw.extend_from_slice(&buf[..n]);
-
-        if let Some(header_end) = find_header_end(&raw) {
-            let header = &raw[..header_end];
-            if let Some(len) = content_length(header)
-                && raw.len() >= header_end + 4 + len
-            {
-                break;
-            }
-            // Chunked bodies end with a zero-length chunk. We do not decode
-            // chunks (the IP scan tolerates the framing), just stop early.
-            if transfer_encoding_is_chunked(header) && raw.ends_with(b"0\r\n\r\n") {
-                break;
-            }
-        }
-        if raw.len() >= MAX_RESPONSE_BYTES {
-            break;
-        }
-    }
-
-    let header_end = find_header_end(&raw).ok_or_else(|| "malformed HTTP response".to_string())?;
-    let header = String::from_utf8_lossy(&raw[..header_end]);
-    let status = header
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| "malformed HTTP status line".to_string())?;
-    if !(200..300).contains(&status) {
-        // Give the operator something actionable for the common redirect case.
-        if (300..400).contains(&status)
-            && let Some(location) = header_value(&header, "location")
+            .map_err(|err| format!("sending request: {err}"))?;
+        let (parts, body) = response.into_parts();
+        let status = parts.status;
+        if status.is_redirection()
+            && let Some(location) = parts
+                .headers
+                .get(header::LOCATION)
+                .and_then(|value| value.to_str().ok())
         {
             return Err(format!(
-                "endpoint returned HTTP {status} redirect to {location}; \
-                 set auto_external_ip to that https:// URL"
+                "endpoint returned HTTP {} redirect to {location}; \
+                 set auto_external_ip to that https:// URL",
+                status.as_u16()
             ));
         }
-        return Err(format!(
-            "endpoint returned HTTP {status} (body: {})",
-            preview(&String::from_utf8_lossy(&raw[header_end + 4..]))
-        ));
-    }
 
-    Ok(String::from_utf8_lossy(&raw[header_end + 4..]).into_owned())
-}
-
-fn find_header_end(raw: &[u8]) -> Option<usize> {
-    raw.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn header_value<'a>(header: &'a str, name: &str) -> Option<&'a str> {
-    header.lines().find_map(|line| {
-        let (key, value) = line.split_once(':')?;
-        if key.trim().eq_ignore_ascii_case(name) {
-            Some(value.trim())
-        } else {
-            None
+        let body = Limited::new(body, MAX_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|err| format!("reading response: {err}"))?
+            .to_bytes();
+        let body = String::from_utf8_lossy(&body);
+        if !status.is_success() {
+            return Err(format!(
+                "endpoint returned HTTP {} (body: {})",
+                status.as_u16(),
+                preview(&body)
+            ));
         }
-    })
-}
+        Ok(body.into_owned())
+    };
 
-fn content_length(header: &[u8]) -> Option<usize> {
-    header_value(&String::from_utf8_lossy(header), "content-length")?.parse().ok()
-}
-
-fn transfer_encoding_is_chunked(header: &[u8]) -> bool {
-    header_value(&String::from_utf8_lossy(header), "transfer-encoding")
-        .is_some_and(|value| value.to_ascii_lowercase().contains("chunked"))
+    // Drive the connection and read its decoded body within the same timeout.
+    tokio::select! {
+        result = read => result,
+        Err(err) = connection => Err(format!("HTTP connection failed: {err}")),
+    }
 }
 
 fn preview(body: &str) -> String {
@@ -387,6 +343,7 @@ fn preview(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
     #[test]
@@ -550,6 +507,11 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn resolve_rejects_unspecified_ipv4() {
+        assert!(resolve("0.0.0.0").await.is_err());
+    }
+
     /// Spawn a one-shot HTTP server that answers with `status` and `body`.
     async fn mock_http_server(status: &'static str, body: &'static str) -> String {
         mock_http_raw(format!(
@@ -583,7 +545,7 @@ mod tests {
     async fn resolve_handles_chunked_response() {
         let url = mock_http_raw(
             "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
-             b\r\n203.0.113.5\r\n0\r\n\r\n"
+             9\r\n203.0.113\r\n3\r\n.5\n\r\n0\r\n\r\n"
                 .to_string(),
         )
         .await;

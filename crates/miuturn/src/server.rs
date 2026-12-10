@@ -566,6 +566,18 @@ impl TurnServer {
         self.auth_manager = Some(auth_manager);
     }
 
+    /// Configure the minimum allocation lifetime before starting listeners.
+    pub async fn set_min_allocation_duration_secs(&self, minimum: Option<u32>) -> Result<(), &'static str> {
+        if minimum.zip(self.max_allocation_duration_secs).is_some_and(|(min, max)| min > max) {
+            return Err("min_allocation_duration_secs must not exceed max_allocation_duration_secs");
+        }
+        self.allocation_table.set_min_allocation_duration_secs(minimum);
+        self.channel_table.write().await.set_lifetime_floor(
+            std::time::Duration::from_secs(minimum.unwrap_or(0) as u64),
+        );
+        Ok(())
+    }
+
     /// Attach the metrics collector to the allocation table (recorded at
     /// allocation/channel lifecycle points and per handled request).
     pub fn set_metrics(&mut self, metrics: Option<crate::metrics::Metrics>) {
@@ -577,6 +589,9 @@ impl TurnServer {
     /// There is no global-password fallback.
     fn resolve_credential(&self, username: &str) -> Option<Credential> {
         if let Some(ref am) = self.auth_manager {
+            if am.uses_secret_credentials() {
+                return am.get_user_password(username).map(Credential::Static);
+            }
             if let Some(password) = am.get_user_password(username) {
                 return Some(Credential::Static(password));
             }
@@ -654,12 +669,15 @@ impl TurnServer {
         fingerprint: &str,
     ) -> crate::persist::PersistedState {
         let (allocations, counters) = self.allocation_table.export_persisted();
+        let owners: std::collections::HashSet<_> = allocations.iter().map(|a| a.relayed_addr).collect();
+        let channels = self.channel_table.read().await.export_bindings().into_iter()
+            .filter(|binding| owners.contains(&binding.relayed_addr)).collect();
         crate::persist::PersistedState {
             version: crate::persist::STATE_VERSION,
             saved_at_epoch: crate::persist::epoch_secs_now(),
             config_fingerprint: fingerprint.to_string(),
             allocations,
-            channels: self.channel_table.read().await.export_bindings(),
+            channels,
             nonces: self.export_nonces(),
             counters,
         }
@@ -673,29 +691,32 @@ impl TurnServer {
         &self,
         settings: crate::persist::PersistSettings,
         fingerprint: String,
-    ) {
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if !settings.enabled {
-            return;
+            return None;
         }
         if tokio::runtime::Handle::try_current().is_err() {
-            return;
+            return None;
         }
         if !BackgroundTaskFlags::claim(&self.bg_tasks.checkpoint) {
-            return;
+            return None;
         }
 
         let server = self.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             let interval =
                 tokio::time::Duration::from_secs(settings.checkpoint_interval_secs.max(1));
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            // First tick fires immediately; by then nothing has changed yet,
-            // so the change-detection below keeps it a no-op write.
+            // The first tick is immediate; queued/in-progress restoration
+            // must remain intact before any replacement snapshot is saved.
             let mut last_saved: Option<String> = None;
 
             loop {
                 ticker.tick().await;
+                if server.allocation_table.has_pending_restore() {
+                    continue;
+                }
                 let state = server.build_persisted_state(&fingerprint).await;
                 // `saved_at_epoch` differs every tick; compare without it so
                 // an idle server neither rewrites the file nor logs.
@@ -729,7 +750,7 @@ impl TurnServer {
                     }
                 }
             }
-        });
+        }))
     }
 
     /// Start a background task to periodically dump statistics
@@ -1110,45 +1131,48 @@ impl TurnServer {
         }
     }
 
+    /// Restore after every configured UDP listener has been bound.
+    pub async fn restore_udp_sessions(
+        &self,
+        sockets: &[Arc<UdpSocket>],
+    ) -> Result<crate::allocation::RestoreSummary, std::io::Error> {
+        let mut listeners = HashMap::new();
+        for socket in sockets {
+            listeners.insert(socket.local_addr()?, socket.clone());
+        }
+        let channels = self.channel_table.read().await.clone();
+        let summary = self.allocation_table.restore_pending_with_sockets(&channels, &listeners).await;
+        if summary.restored + summary.skipped_expired + summary.failed
+            + summary.channels_restored + summary.channels_skipped_orphaned > 0 {
+            info!(restored = summary.restored, skipped_expired = summary.skipped_expired,
+                failed = summary.failed, channels_restored = summary.channels_restored,
+                channels_skipped_orphaned = summary.channels_skipped_orphaned,
+                "persist: session restore complete");
+        }
+        Ok(summary)
+    }
+
     pub async fn run_udp(
         &self,
         addr: SocketAddr,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        // Start cleanup tasks now that we're in an async runtime context
+        let socket = Arc::new(UdpSocket::bind(addr).await?);
+        self.restore_udp_sessions(&[socket.clone()]).await?;
+        self.run_udp_with_socket(socket).await
+    }
+
+    /// Start receiving on an already-bound listener after coordinated restore.
+    pub async fn run_udp_with_socket(
+        &self,
+        socket: Arc<UdpSocket>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         self.start_nonce_cleanup_task();
         self.start_channel_cleanup_task();
         self.start_allocation_cleanup_task();
-        self.start_stats_dump_task(
-            self.stats_dump_interval_secs,
-            self.stats_dump_skip_if_no_change,
-        );
+        self.start_stats_dump_task(self.stats_dump_interval_secs, self.stats_dump_skip_if_no_change);
         self.start_pacing_report_task();
-
-        let socket = Arc::new(UdpSocket::bind(addr).await?);
-        info!("TURN UDP server listening on {}", addr);
-
-        // Set main socket for Data Indication NAT traversal
+        info!("TURN UDP server listening on {}", socket.local_addr()?);
         self.allocation_table.set_main_socket(socket.clone());
-
-        // Re-attach persisted allocations (restart restore). No-op unless
-        // `main` queued a snapshot from the state file. Runs before the
-        // receive loop starts so restored sessions are live for the very
-        // first client packet.
-        let channel_table = self.channel_table.read().await.clone();
-        let summary = self.allocation_table.restore_pending(&channel_table).await;
-        if summary.restored > 0
-            || summary.skipped_expired > 0
-            || summary.failed > 0
-            || summary.channels_restored > 0
-        {
-            info!(
-                restored = summary.restored,
-                skipped_expired = summary.skipped_expired,
-                failed = summary.failed,
-                channels_restored = summary.channels_restored,
-                "persist: session restore complete"
-            );
-        }
 
         // Optimized worker pool with stable per-client message distribution.
         //
@@ -1237,7 +1261,6 @@ impl TurnServer {
                     }
                 };
 
-                let data = Bytes::copy_from_slice(&buf[..len]);
                 let worker_idx = {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                     peer_addr.hash(&mut hasher);
@@ -1245,39 +1268,45 @@ impl TurnServer {
                 };
 
                 // Stable distribution by client address: preserves per-client ordering.
-                if let Err(err) = senders[worker_idx].try_send((data, peer_addr)) {
-                    // Rate-limited: at storm rates an error-per-drop log line
-                    // itself steals the worker's CPU and deepens the stall.
-                    // First drop per second per worker logs; the rest only
-                    // bump the counter (visible in the stats dump).
-                    //
-                    // Closed and Full are different failures with different
-                    // remedies and must not share a counter: Full = traffic
-                    // exceeds drain rate (scale workers), Closed = the worker
-                    // task has died (grep for panics; pre-0.5.5 this used to
-                    // masquerade as endless "queue full" at trivial traffic).
-                    let now = std::time::Instant::now();
-                    let mut last = last_drop_log[worker_idx].lock();
-                    if last.map(|t| now.duration_since(t).as_secs() >= 1).unwrap_or(true) {
-                        *last = Some(now);
-                        if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
-                            error!(
-                                "Worker {} task is DEAD (channel closed) — every packet for its clients is now dropped until restart. Check for worker panics above.",
-                                worker_idx
-                            );
-                        } else {
-                            error!("Worker {} queue full, dropping messages (count in stats.total_queue_drops)", worker_idx);
-                        }
+                let err = match senders[worker_idx].try_reserve() {
+                    Ok(slot) => {
+                        slot.send((Bytes::copy_from_slice(&buf[..len]), peer_addr));
+                        continue;
                     }
-                    if matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_)) {
-                        stats
-                            .total_worker_closed_drops
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Err(err) => err,
+                };
+                // Rate-limited: at storm rates an error-per-drop log line
+                // itself steals the worker's CPU and deepens the stall.
+                // First drop per second per worker logs; the rest only
+                // bump the counter (visible in the stats dump).
+                //
+                // Closed and Full are different failures with different
+                // remedies and must not share a counter: Full = traffic
+                // exceeds drain rate (scale workers), Closed = the worker
+                // task has died (grep for panics; pre-0.5.5 this used to
+                // masquerade as endless "queue full" at trivial traffic).
+                let closed = matches!(err, tokio::sync::mpsc::error::TrySendError::Closed(_));
+                let now = std::time::Instant::now();
+                let mut last = last_drop_log[worker_idx].lock();
+                if last.map(|t| now.duration_since(t).as_secs() >= 1).unwrap_or(true) {
+                    *last = Some(now);
+                    if closed {
+                        error!(
+                            "Worker {} task is DEAD (channel closed) — every packet for its clients is now dropped until restart. Check for worker panics above.",
+                            worker_idx
+                        );
                     } else {
-                        stats
-                            .total_queue_drops
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        error!("Worker {} queue full, dropping messages (count in stats.total_queue_drops)", worker_idx);
                     }
+                }
+                if closed {
+                    stats
+                        .total_worker_closed_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    stats
+                        .total_queue_drops
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         });
@@ -1953,9 +1982,10 @@ async fn handle_allocate(
             .allocation_table
             .remove_allocation(&old_relayed, Some(&ch_table));
     }
+    let client_is_tcp = recv_socket.is_none();
     let allocation = match server
         .allocation_table
-        .create_allocation_with_socket(client_addr, Some(lifetime), &ch_table, recv_socket)
+        .create_allocation_for_transport(client_addr, Some(lifetime), &ch_table, recv_socket, client_is_tcp)
         .await
     {
         Ok(a) => a,
@@ -3695,6 +3725,46 @@ mod tests {
         panic!("authenticated Allocate should eventually succeed");
     }
 
+    #[tokio::test]
+    async fn review_checkpoint_preserves_pending_restore() {
+        let server = TurnServer::new(Ipv4Addr::LOCALHOST, "review".into());
+        let now = crate::persist::epoch_secs_now();
+        let saved = crate::persist::PersistedAllocation {
+            id: [4; 12], client_addr: "127.0.0.1:45006".parse().unwrap(),
+            server_addr: "127.0.0.1:3478".parse().unwrap(),
+            relayed_addr: "127.0.0.1:55300".parse().unwrap(), username: None,
+            created_at_epoch: now, refreshed_at_epoch: now, lifetime_secs: 600,
+            permissions: vec![], bytes_forwarded: 0, messages_forwarded: 0,
+        };
+        let mut state = server.build_persisted_state("review").await;
+        state.allocations.push(saved.clone());
+        let path = std::env::temp_dir().join(format!("miuturn-pending-regression-{}.json", std::process::id()));
+        crate::persist::save_state(&path, &state).unwrap();
+        server.allocation_table.set_pending_restore(vec![saved], vec![]);
+        let _ = server.start_checkpoint_task(crate::persist::PersistSettings {
+            enabled: true, path: path.clone(), checkpoint_interval_secs: 1,
+        }, "review".into());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let saved_count = crate::persist::load_state(&path).unwrap().allocations.len();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(saved_count, 1, "pending restore cannot be replaced by an empty checkpoint");
+    }
+
+    #[tokio::test]
+    async fn review_tcp_channels_are_not_persisted_without_udp_owner() {
+        let server = TurnServer::new(Ipv4Addr::LOCALHOST, "review".into());
+        let channels = server.channel_table.read().await.clone();
+        let allocation = server.allocation_table.create_allocation_for_transport(
+            "127.0.0.1:45007".parse().unwrap(), None, &channels, None, true,
+        ).await.unwrap();
+        let relay = allocation.read().relayed_addr;
+        channels.bind(0x4000, "127.0.0.1:45008".parse().unwrap(), relay).unwrap();
+        let snapshot = server.build_persisted_state("review").await;
+        assert!(snapshot.allocations.is_empty());
+        assert!(snapshot.channels.is_empty(), "channel snapshots must have a persisted UDP owner");
+        server.allocation_table.remove_allocation(&relay, Some(&channels));
+    }
+
     /// A TurnServer with only ephemeral (shared-secret) credentials enabled.
     fn ephemeral_server(realm: &str, policy: ExpiredTokenPolicy) -> (TurnServer, ShortTermCredentialManager) {
         let mut server = TurnServer::new(Ipv4Addr::new(127, 0, 0, 1), realm.to_string());
@@ -4048,4 +4118,16 @@ mod tests {
             "summary must stay at info level:\n{out2}"
         );
     }
+
+    #[tokio::test]
+    async fn allocation_lifetime_floor_preserves_limits_and_explicit_release() {
+        let server = TurnServer::with_limits(Ipv4Addr::LOCALHOST, "floor-test".into(), None, Some(14_400), None);
+        assert_eq!(server.allocation_table.effective_allocation_lifetime(Some(600)), 600);
+        assert!(server.set_min_allocation_duration_secs(Some(14_401)).await.is_err());
+        server.set_min_allocation_duration_secs(Some(14_400)).await.unwrap();
+        assert_eq!(server.allocation_table.effective_allocation_lifetime(Some(600)), 14_400);
+        assert_eq!(server.allocation_table.effective_allocation_lifetime(Some(28_800)), 14_400);
+        assert_eq!(server.allocation_table.effective_allocation_lifetime(Some(0)), 0);
+    }
+
 }

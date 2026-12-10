@@ -78,6 +78,9 @@ pub struct ServerConfig {
     pub max_concurrent_allocations: Option<usize>,
     pub max_bandwidth_bytes_per_sec: Option<u64>,
     pub max_allocation_duration_secs: Option<u32>,
+    /// Minimum nonzero Allocate/Refresh lifetime, disabled by default.
+    #[serde(default)]
+    pub min_allocation_duration_secs: Option<u32>,
     #[serde(default = "ServerConfig::default_stats_dump_interval_secs")]
     pub stats_dump_interval_secs: u64,
     #[serde(default = "ServerConfig::default_stats_dump_skip_if_no_change")]
@@ -292,6 +295,7 @@ impl Default for Config {
                 max_concurrent_allocations: None,
                 max_bandwidth_bytes_per_sec: None,
                 max_allocation_duration_secs: None,
+                min_allocation_duration_secs: None,
                 stats_dump_interval_secs: 30,
                 stats_dump_skip_if_no_change: true,
                 server_name: ServerConfig::default_server_name(),

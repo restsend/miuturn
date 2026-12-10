@@ -20,12 +20,13 @@ use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Bump when the on-disk shape of [`PersistedState`] changes in a
 /// backwards-incompatible way. Loaders reject files with a different version
 /// (treated as corrupt → fresh start) instead of guessing.
-pub const STATE_VERSION: u32 = 1;
+pub const STATE_VERSION: u32 = 2;
 
 /// Resolved `[persist]` settings.
 #[derive(Debug, Clone)]
@@ -122,7 +123,7 @@ pub struct PersistedState {    pub version: u32,
 /// Sessions waiting to be re-attached after a restart. Handed from `main`
 /// (where the state file is loaded) to the `AllocationTable`, and consumed
 /// once the main UDP socket is bound (`run_udp` → `restore_pending`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct PendingRestore {
     pub allocations: Vec<PersistedAllocation>,
     pub channels: Vec<PersistedChannel>,
@@ -192,7 +193,7 @@ pub fn config_fingerprint(config: &Config) -> String {
     hex::encode(digest)
 }
 
-/// Atomically write `state` to `path`: serialize → write `path.tmp` →
+/// Atomically write `state` to `path`: serialize → write a unique temporary file →
 /// `sync_all` → rename over `path` → fsync the parent directory. A crash at
 /// any point leaves either the previous file or the new file, never a torn
 /// one. Parent directories are created if missing.
@@ -204,13 +205,17 @@ pub fn save_state(path: &Path, state: &PersistedState) -> std::io::Result<()> {
     let json = serde_json::to_string(state)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-    let tmp_path = tmp_path_for(path);
-    {
-        let mut f = std::fs::File::create(&tmp_path)?;
-        f.write_all(json.as_bytes())?;
-        f.sync_all()?;
+    let (tmp_path, mut file) = create_temp_file(path)?;
+    let result = (|| {
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp_path, path)
+    })();
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(error);
     }
-    std::fs::rename(&tmp_path, path)?;
 
     // Best-effort directory fsync so the rename itself survives power loss.
     if let Some(parent) = path.parent()
@@ -221,10 +226,25 @@ pub fn save_state(path: &Path, state: &PersistedState) -> std::io::Result<()> {
     Ok(())
 }
 
-fn tmp_path_for(path: &Path) -> PathBuf {
-    let mut s = path.as_os_str().to_os_string();
-    s.push(".tmp");
-    PathBuf::from(s)
+// Each writer owns an exclusively created inode until publication. Sharing a
+// temporary file would let a concurrent writer modify it after another renames it.
+fn create_temp_file(path: &Path) -> std::io::Result<(PathBuf, std::fs::File)> {
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(".tmp-{}-{id}", std::process::id()));
+        let tmp_path = PathBuf::from(name);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 /// Load and validate a state file. A file that fails validation is reported
@@ -356,8 +376,68 @@ mod tests {
         let loaded = load_state(&path).unwrap();
         assert_eq!(loaded, state);
         // No leftover temp file after a successful save.
-        assert!(!tmp_path_for(&path).exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_concurrent_saves_publish_complete_snapshots() {
+        let dir = temp_dir("concurrent");
+        let path = dir.join("state.json");
+        save_state(&path, &sample_state()).unwrap();
+        let states: Vec<_> = (0..8)
+            .map(|writer| {
+                let mut state = sample_state();
+                state.saved_at_epoch += writer;
+                state.config_fingerprint = writer.to_string().repeat(64 * 1024);
+                state
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(states.len());
+        std::thread::scope(|scope| {
+            let writers: Vec<_> = states
+                .iter()
+                .map(|state| {
+                    let path = &path;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut results = Vec::new();
+                        for _ in 0..8 {
+                            barrier.wait();
+                            let result = save_state(path, state);
+                            // All writers must reach the next barrier even if a save fails.
+                            barrier.wait();
+                            results.push(result);
+                        }
+                        for result in results {
+                            result.unwrap();
+                        }
+                    })
+                })
+                .collect();
+            for writer in writers {
+                writer.join().unwrap();
+            }
+        });
+        assert!(states.contains(&load_state(&path).unwrap()));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn test_failed_save_cleans_up_temporary_file() {
+        let dir = temp_dir("rename-failure");
+        let path = dir.join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("keep"), "previous content").unwrap();
+
+        assert!(save_state(&path, &sample_state()).is_err());
+        assert_eq!(
+            std::fs::read_to_string(path.join("keep")).unwrap(),
+            "previous content"
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -393,10 +473,13 @@ mod tests {
         let dir = temp_dir("version");
         let path = dir.join("state.json");
         let mut state = sample_state();
-        state.version = STATE_VERSION + 1;
-        save_state(&path, &state).unwrap();
-        let err = load_state(&path).unwrap_err();
-        assert!(matches!(err, PersistLoadError::Corrupt(_)));
+        for version in [1, STATE_VERSION + 1] {
+            state.version = version;
+            save_state(&path, &state).unwrap();
+            let original = std::fs::read(&path).unwrap();
+            assert!(matches!(load_state(&path), Err(PersistLoadError::Corrupt(_))));
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -412,7 +495,10 @@ mod tests {
         let mut newer = sample_state();
         newer.saved_at_epoch += 100;
         // Write only the tmp side of a "new" save.
-        std::fs::write(tmp_path_for(&path), serde_json::to_string(&newer).unwrap()).unwrap();
+        let (_tmp_path, mut file) = create_temp_file(&path).unwrap();
+        file.write_all(serde_json::to_string(&newer).unwrap().as_bytes())
+            .unwrap();
+        drop(file);
 
         // The previous full state is still intact and readable.
         assert_eq!(load_state(&path).unwrap(), old);

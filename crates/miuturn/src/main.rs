@@ -20,6 +20,15 @@ impl LocalTime {
     fn offset() -> time::UtcOffset {
         time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC)
     }
+
+    fn format(now: time::OffsetDateTime) -> Result<String, time::error::Format> {
+        let now = if now.offset().seconds_past_minute() == 0 {
+            now
+        } else {
+            now.to_offset(time::UtcOffset::UTC)
+        };
+        now.format(&time::format_description::well_known::Rfc3339)
+    }
 }
 
 impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
@@ -28,7 +37,7 @@ impl tracing_subscriber::fmt::time::FormatTime for LocalTime {
         w: &mut tracing_subscriber::fmt::format::Writer<'_>,
     ) -> std::fmt::Result {
         let now = time::OffsetDateTime::now_utc().to_offset(Self::offset());
-        match now.format(&time::format_description::well_known::Rfc3339) {
+        match Self::format(now) {
             Ok(stamped) => w.write_str(&stamped),
             Err(_) => Err(std::fmt::Error),
         }
@@ -86,8 +95,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let log_reload: Option<Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>> =
         Some(Arc::new(move |level: &str| {
-            log_filter.set_level(level);
-            Ok(())
+            if log_filter.set_level(level) {
+                Ok(())
+            } else {
+                Err(format!("unsupported log level: {level}"))
+            }
         }));
 
     // Startup public-IP discovery (`server.auto_external_ip`). The resolved
@@ -120,12 +132,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // the process start time — the three things a production log reader needs
     // to know exactly which binary has been running for how long.
     let build_time = option_env!("MIUTURN_BUILD_TIME").unwrap_or("unknown");
-    let started_at = time::OffsetDateTime::now_utc()
-        .to_offset(LocalTime::offset())
-        .format(&time::format_description::well_known::Rfc3339)
+    let started_at = LocalTime::format(time::OffsetDateTime::now_utc().to_offset(LocalTime::offset()))
         .unwrap_or_else(|_| "unknown".into());
     println!(
-        "Version: {} (built {} UTC, git {}, started {} local)",
+        "Version: {} (built {} UTC, git {}, started {})",
         env!("CARGO_PKG_VERSION"),
         build_time,
         option_env!("MIUTURN_BUILD_GIT").unwrap_or("unknown"),
@@ -167,6 +177,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             .map(|b| b as usize),
         false,
     );
+
+    server.set_min_allocation_duration_secs(config.server.min_allocation_duration_secs).await?;
 
     // Resolve the shared secret for ephemeral TURN REST API credentials.
     // `auth.shared_secret` takes precedence over the legacy `http.turn_rest_secret`.
@@ -276,9 +288,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
         }
 
-        // Periodic checkpoint while running.
-        server.start_checkpoint_task(persist_settings.clone(), persist_fingerprint.clone());
-
         // Container deployments: a state path outside a mounted volume is
         // wiped on container recreation, silently degrading to the old
         // drop-everything restart. miuturn cannot see the host's mount table,
@@ -346,6 +355,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         auth_manager.add_acl_rule(rule);
     }
 
+    // Bind every UDP entry point before restoring any session. Restored
+    // allocations retain the original client-facing socket and source port.
+    let mut udp_sockets = Vec::new();
+    for listener in &config.server.listening {
+        if listener.protocol == "udp" {
+            udp_sockets.push(Arc::new(tokio::net::UdpSocket::bind(listener.addr()).await?));
+        }
+    }
+    server.restore_udp_sessions(&udp_sockets).await?;
+    let checkpoint_task = server.start_checkpoint_task(
+        persist_settings.clone(), persist_fingerprint.clone(),
+    );
+    let mut udp_sockets = udp_sockets.into_iter();
+
     for listener in &config.server.listening {
         let addr: SocketAddr = listener.addr();
         match listener.protocol.as_str() {
@@ -359,8 +382,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             }
             "udp" => {
                 let srv = server.clone();
+                let socket = udp_sockets.next().expect("configured UDP listener was bound");
                 tokio::spawn(async move {
-                    if let Err(e) = srv.run_udp(addr).await {
+                    if let Err(e) = srv.run_udp_with_socket(socket).await {
                         tracing::error!("UDP server error: {}", e);
                     }
                 });
@@ -454,6 +478,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         info!("Ctrl+C received, shutting down");
     }
 
+    // Abort and await: an in-progress synchronous write must finish before
+    // the final snapshot is published, so an older checkpoint cannot win.
+    if let Some(task) = checkpoint_task {
+        task.abort();
+        let _ = task.await;
+    }
+
     // Final save: covers sessions created since the last checkpoint. Even if
     // this fails, the last checkpoint is still on disk.
     if persist_settings.enabled {
@@ -475,4 +506,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     info!("Shutting down...");
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::LocalTime;
+
+    #[test]
+    fn timestamp_preserves_minute_offsets_and_uses_utc_for_second_offsets() {
+        let instant = time::OffsetDateTime::UNIX_EPOCH;
+        for (seconds, expected) in [
+            (28_800, "1970-01-01T08:00:00+08:00"),
+            (20_700, "1970-01-01T05:45:00+05:45"),
+            (28_830, "1970-01-01T00:00:00Z"),
+            (-12_615, "1970-01-01T00:00:00Z"),
+        ] {
+            let offset = time::UtcOffset::from_whole_seconds(seconds).unwrap();
+            assert_eq!(LocalTime::format(instant.to_offset(offset)).unwrap(), expected);
+        }
+    }
 }
