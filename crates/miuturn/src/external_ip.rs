@@ -38,7 +38,8 @@ const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// `spec` is an `http://` / `https://` URL, a literal IPv4 address, or an
 /// environment-variable reference (`"$NAME"` / `"${NAME}"`) whose value is one
 /// of those. The first IPv4 literal in the response body is returned. Errors
-/// are human-readable; startup will fall back to the configured static address.
+/// are human-readable; startup can fall back to `server.external_ip` when a
+/// static address is configured.
 pub async fn resolve(spec: &str) -> Result<Ipv4Addr, String> {
     resolve_with_env(spec, |name| std::env::var(name).ok()).await
 }

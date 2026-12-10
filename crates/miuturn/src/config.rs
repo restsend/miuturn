@@ -60,14 +60,14 @@ impl Default for PersistConfig {
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ServerConfig {
     pub realm: String,
-    /// Relay address advertised to clients. Used as-is unless
-    /// `auto_external_ip` succeeds at startup, in which case the discovered
-    /// address replaces this value at runtime.
+    /// Static relay address or fallback for `auto_external_ip`.
+    /// May be omitted when startup discovery supplies the address.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub external_ip: String,
     /// Optional HTTP(S) endpoint that reports the machine's public IPv4
     /// address, fetched once at startup (e.g. `"https://ifconfig.me"`), or an
     /// environment-variable reference (`"$IP_URL"` / `"${IP_URL}"`).
-    /// On failure the server logs a warning and keeps `external_ip`.
+    /// On failure the server uses `external_ip` if one is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_external_ip: Option<String>,
     #[serde(default)]

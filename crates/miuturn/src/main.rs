@@ -103,9 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         }));
 
     // Startup public-IP discovery (`server.auto_external_ip`). The resolved
-    // address replaces external_ip for everything downstream (relay advertising,
-    // admin console, persistence fingerprint). A transient network failure must
-    // never keep the TURN server down, so fall back to the configured value.
+    // address replaces external_ip for relay advertising, the admin console and
+    // the persistence fingerprint. Use a static fallback if one is configured.
     if let Some(spec) = config.server.auto_external_ip.clone() {
         match miuturn::resolve_external_ip(&spec).await {
             Ok(ip) => {
@@ -116,6 +115,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 );
                 config.server.external_ip = ip.to_string();
             }
+            Err(e) if config.server.external_ip.trim().is_empty() => {
+                return Err(format!(
+                    "auto external IP discovery failed and server.external_ip is unset: {e}"
+                )
+                .into());
+            }
             Err(e) => {
                 warn!(
                     source = %spec,
@@ -125,6 +130,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 );
             }
         }
+    }
+    if config.server.external_ip.trim().is_empty() {
+        return Err("set server.external_ip or server.auto_external_ip".into());
     }
 
     println!("Starting miuturn TURN server");

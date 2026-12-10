@@ -168,8 +168,9 @@ reference — `"$IP_URL"` or `"${IP_URL}"` — expanded once at startup; the
 variable's value can be a URL or a literal IPv4. It is a startup-only setting:
 changing it requires a restart (the admin reload endpoint reports it under
 `restart_required`). If the request fails or times out (5 s), miuturn logs a
-warning and keeps `external_ip`, so a temporary network problem never prevents
-startup.
+warning and keeps `external_ip` if configured. You can omit `external_ip` when
+`auto_external_ip` supplies the relay address. If it cannot supply an address
+and there is no static fallback, startup exits with an error.
 
 ## Agent-Issued TURN Tokens (shared secret)
 
@@ -194,7 +195,7 @@ expired_token_policy = "renew"   # renew | strict | cap
 ```
 
 - `username = "<unix-expiry-secs>:<user-id>"`
-- `credential = hex(HMAC-SHA1(shared_secret, username))`
+- `credential = Base64(HMAC-SHA1(shared_secret, username))` (standard alphabet, with padding)
 
 ### Generating the shared secret
 
@@ -249,7 +250,7 @@ function issueTurnCredential(userId, ttlSecs = 3600) {
   const credential = crypto
     .createHmac("sha1", SECRET)
     .update(username)
-    .digest("hex");
+    .digest("base64");
   return {
     iceServers: [
       {
@@ -269,14 +270,16 @@ function issueTurnCredential(userId, ttlSecs = 3600) {
 Equivalent minter in Python (e.g. for a Flask/FastAPI agent):
 
 ```python
-import hashlib, hmac, os, time
+import base64, hashlib, hmac, os, time
 
 SECRET = os.environ["MIUTURN_SHARED_SECRET"]
 
 def issue_turn_credential(user_id: str, ttl_secs: int = 3600):
     expiry = int(time.time()) + ttl_secs
     username = f"{expiry}:{user_id}"
-    credential = hmac.new(SECRET.encode(), username.encode(), hashlib.sha1).hexdigest()
+    credential = base64.b64encode(
+        hmac.new(SECRET.encode(), username.encode(), hashlib.sha1).digest()
+    ).decode("ascii")
     return {
         "username": username,
         "credential": credential,
@@ -292,7 +295,7 @@ Quick sanity check from a shell (server logs in the token username format):
 
 ```bash
 SECRET="9f86d0..."; EXPIRY=$(( $(date +%s) + 600 )); USER="$EXPIRY:smoke-test"
-echo "$USER -> $(printf '%s' "$USER" | openssl dgst -sha1 -hmac "$SECRET" -hex | awk '{print $NF}')"
+echo "$USER -> $(printf '%s' "$USER" | openssl dgst -sha1 -hmac "$SECRET" -binary | openssl base64 -A)"
 ```
 
 Guidelines for TTL: keep it short (5–60 min). The token only gates the

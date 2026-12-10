@@ -147,6 +147,50 @@ async fn startup_resolves_env_referenced_external_ip() {
     );
 }
 
+#[test]
+fn startup_resolves_fixed_env_ip_without_fallback() {
+    let config = config_with_auto_external_ip(free_udp_port(), "$TURN_PUBLIC_IP")
+        .replace("external_ip = \"192.0.2.1\"\n", "");
+    let line = startup_external_ip(
+        "auto-external-ip-no-fallback",
+        config,
+        &[("TURN_PUBLIC_IP", DISCOVERED_IP)],
+    )
+    .expect("startup banner did not report an external IP");
+    assert_eq!(line.trim(), format!("External IP: {DISCOVERED_IP}"));
+}
+
+#[tokio::test]
+async fn startup_rejects_missing_address_without_fallback() {
+    let config = config_with_auto_external_ip(free_udp_port(), "$TURN_PUBLIC_IP")
+        .replace("external_ip = \"192.0.2.1\"\n", "");
+    for (config, message) in [
+        (config.clone(), "TURN_PUBLIC_IP is not set"),
+        (
+            config.replace("auto_external_ip = \"$TURN_PUBLIC_IP\"\n", ""),
+            "set server.external_ip or server.auto_external_ip",
+        ),
+    ] {
+        let dir = temp_dir("auto-external-ip-required");
+        let config_path = dir.join("miuturn.toml");
+        std::fs::write(&config_path, config).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_miuturn"))
+                .env("CONFIG", &config_path)
+                .env_remove("TURN_PUBLIC_IP")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let output = output.expect("miuturn did not exit").unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn startup_falls_back_when_discovery_fails() {
     let started = Instant::now();

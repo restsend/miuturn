@@ -8,7 +8,8 @@ external_ip = "0.0.0.0"
 # Optional: fetch the public IPv4 at startup from an HTTP(S) "what is my IP"
 # endpoint instead of hardcoding external_ip. Both plain-text ("1.2.3.4") and
 # JSON ({"ip":"1.2.3.4"}) responses work. If the request fails, miuturn logs a
-# warning and falls back to external_ip above, so startup is never blocked.
+# warning and falls back to external_ip above if configured. When external_ip
+# is omitted, startup requires auto_external_ip to resolve successfully.
 #auto_external_ip = "https://ifconfig.me"
 #auto_external_ip = "https://api.ipify.org"
 # Env-var form (docker -e / systemd Environment=): the value may be a URL or IP.
@@ -52,7 +53,7 @@ address = "0.0.0.0:3478"
 # Shared HMAC secret for ephemeral TURN credentials (agent-issued tokens).
 # An agent server holding this secret mints credentials locally:
 #   username   = "<unix-expiry-secs>:<user-id>"
-#   credential = hex(HMAC-SHA1(shared_secret, username))
+#   credential = Base64(HMAC-SHA1(shared_secret, username)) (standard, padded)
 # which miuturn accepts on the TURN port from any client IP.
 # Takes precedence over the deprecated http.turn_rest_secret.
 #
@@ -67,7 +68,6 @@ shared_secret = "changeme-shared-secret"
 #   "cap"    - allocation lifetime capped at the token expiry
 expired_token_policy = "renew"
 
-[auth]
 use_auth_secret = true
 secret = "local-test-secret"
 lifetime = 3600
