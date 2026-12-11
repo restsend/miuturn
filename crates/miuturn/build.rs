@@ -47,7 +47,10 @@ fn main() {
 
     // Resolve paths through Git so .git files and shared worktree refs work too.
     // Watching refs also catches creation of a loose ref after it was packed.
-    for name in ["HEAD", "refs", "packed-refs", "index"] {
+    // HEAD/refs cover commit changes; the staging index is deliberately not
+    // watched — staging alone never changes the resolved identity, so it
+    // would only trigger no-op build-script reruns on every git operation.
+    for name in ["HEAD", "refs", "packed-refs"] {
         watch_git_path(name);
     }
     if let Some(reference) = git_output(&["symbolic-ref", "-q", "HEAD"]) {

@@ -1676,4 +1676,239 @@ checkpoint_interval_secs = 1
         assert!(second.0.wait().unwrap().success());
     }
 
+    /// The documented v1→v2 upgrade boundary: a pre-upgrade (v1) snapshot must
+    /// be rotated aside — never silently loaded, never blocking startup — and
+    /// clients establish fresh allocations afterwards.
+    #[tokio::test]
+    async fn review_v1_snapshot_is_rotated_aside_at_upgrade_boundary() {
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let env = write_config(57100, 57131);
+        let address: SocketAddr = format!("127.0.0.1:{}", env.listen_port).parse().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut first = ChildGuard(spawn_server(&env));
+        wait_until_ready(&client, address).await;
+        allocate(&client, address).await;
+        unsafe { libc::kill(first.0.id() as i32, libc::SIGTERM); }
+        assert!(first.0.wait().unwrap().success());
+
+        // Degrade the saved snapshot to the pre-PR v1 format version.
+        let state = std::fs::read_to_string(&env.state_path).unwrap();
+        assert!(state.contains("\"version\":2"), "final save must have produced a v2 snapshot");
+        std::fs::write(&env.state_path, state.replace("\"version\":2", "\"version\":1")).unwrap();
+
+        let mut second = ChildGuard(spawn_server(&env));
+        wait_until_ready(&client, address).await;
+        let rotated = std::fs::read_dir(&env.dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.corrupt-")
+            });
+        assert!(rotated, "v1 snapshot must be rotated aside at the v2 upgrade boundary");
+        // Fresh start: clients establish new allocations without friction.
+        let relayed = allocate(&client, address).await;
+        assert!(
+            relayed.port() >= env.relay_start && relayed.port() <= env.relay_end,
+            "fresh allocation must come from the configured relay range"
+        );
+        unsafe { libc::kill(second.0.id() as i32, libc::SIGTERM); }
+        assert!(second.0.wait().unwrap().success());
+    }
+
+    /// Authenticated Allocate with an explicit LIFETIME; returns the granted
+    /// LIFETIME from the success response.
+    async fn allocate_requesting_lifetime(
+        socket: &UdpSocket,
+        server: SocketAddr,
+        lifetime: Option<u32>,
+    ) -> u32 {
+        let tid = rand_tid();
+        let (nonce, realm) = get_nonce(socket, server, tid).await;
+        let mut attributes = vec![Attribute {
+            attr_type: Attribute::REQUESTED_TRANSPORT,
+            value: Bytes::from_static(&[0x11, 0, 0, 0]),
+        }];
+        if let Some(lifetime) = lifetime {
+            attributes.push(Attribute {
+                attr_type: Attribute::LIFETIME,
+                value: Bytes::copy_from_slice(&lifetime.to_be_bytes()),
+            });
+        }
+        let mut req = Message {
+            header: MessageHeader {
+                method: Method::Allocate,
+                event_type: EventType::Request,
+                message_length: 0,
+                magic_cookie: MAGIC,
+                transaction_id: tid,
+            },
+            attributes,
+        };
+        sign_request(&mut req, USERNAME, &realm, &nonce, PASSWORD);
+        socket.send_to(&req.encode(), server).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (len, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .expect("timeout waiting for Allocate response")
+            .unwrap();
+        let resp = Message::parse(&buf[..len]).unwrap();
+        assert_eq!(resp.header.event_type, EventType::Success);
+        let attr = resp
+            .get_attribute(Attribute::LIFETIME)
+            .expect("Allocate success carries LIFETIME");
+        let value = &attr.value;
+        assert_eq!(value.len(), 4);
+        u32::from_be_bytes([value[0], value[1], value[2], value[3]])
+    }
+
+    /// Authenticated Refresh; returns the granted LIFETIME (Success expected).
+    async fn refresh_granted(socket: &UdpSocket, server: SocketAddr, lifetime: u32) -> u32 {
+        let tid = rand_tid();
+        let (nonce, realm) = get_nonce(socket, server, tid).await;
+        let mut req = Message {
+            header: MessageHeader {
+                method: Method::Refresh,
+                event_type: EventType::Request,
+                message_length: 0,
+                magic_cookie: MAGIC,
+                transaction_id: tid,
+            },
+            attributes: vec![Attribute {
+                attr_type: Attribute::LIFETIME,
+                value: Bytes::copy_from_slice(&lifetime.to_be_bytes()),
+            }],
+        };
+        sign_request(&mut req, USERNAME, &realm, &nonce, PASSWORD);
+        socket.send_to(&req.encode(), server).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (len, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .expect("timeout waiting for Refresh response")
+            .unwrap();
+        let resp = Message::parse(&buf[..len]).unwrap();
+        assert_eq!(
+            resp.header.event_type,
+            EventType::Success,
+            "Refresh with an explicit lifetime should succeed"
+        );
+        let attr = resp
+            .get_attribute(Attribute::LIFETIME)
+            .expect("Refresh success carries LIFETIME");
+        let value = &attr.value;
+        u32::from_be_bytes([value[0], value[1], value[2], value[3]])
+    }
+
+    /// Authenticated Refresh expected to fail (e.g. 437 after release).
+    async fn refresh_expect_error(socket: &UdpSocket, server: SocketAddr, lifetime: u32) {
+        let tid = rand_tid();
+        let (nonce, realm) = get_nonce(socket, server, tid).await;
+        let mut req = Message {
+            header: MessageHeader {
+                method: Method::Refresh,
+                event_type: EventType::Request,
+                message_length: 0,
+                magic_cookie: MAGIC,
+                transaction_id: tid,
+            },
+            attributes: vec![Attribute {
+                attr_type: Attribute::LIFETIME,
+                value: Bytes::copy_from_slice(&lifetime.to_be_bytes()),
+            }],
+        };
+        sign_request(&mut req, USERNAME, &realm, &nonce, PASSWORD);
+        socket.send_to(&req.encode(), server).await.unwrap();
+
+        let mut buf = [0u8; 2048];
+        let (len, _) = timeout(Duration::from_secs(3), socket.recv_from(&mut buf))
+            .await
+            .expect("timeout waiting for Refresh response")
+            .unwrap();
+        let resp = Message::parse(&buf[..len]).unwrap();
+        assert_eq!(
+            resp.header.event_type,
+            EventType::Error,
+            "Refresh on a released allocation must fail"
+        );
+    }
+
+    /// `server.min_allocation_duration_secs` as seen through the binary: the
+    /// floor raises short Allocate/Refresh lifetimes, the RFC default survives,
+    /// and an explicit zero still releases (the floor must not resurrect it).
+    #[tokio::test]
+    async fn review_min_allocation_lifetime_floor_enforced_by_binary() {
+        struct ChildGuard(Child);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let env = write_config(57400, 57431);
+        let config = std::fs::read_to_string(&env.config_path).unwrap();
+        std::fs::write(&env.config_path, config.replacen(
+            "max_allocation_duration_secs = 600",
+            "max_allocation_duration_secs = 600\nmin_allocation_duration_secs = 300",
+            1,
+        )).unwrap();
+        let address: SocketAddr = format!("127.0.0.1:{}", env.listen_port).parse().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut server = ChildGuard(spawn_server(&env));
+        wait_until_ready(&client, address).await;
+
+        // Short requests are raised to the floor (under the 600s maximum).
+        let granted = allocate_requesting_lifetime(&client, address, Some(60)).await;
+        assert_eq!(granted, 300, "Allocate below the floor must be raised to it");
+        // The floor applies to Refresh too.
+        let granted = refresh_granted(&client, address, 30).await;
+        assert_eq!(granted, 300, "Refresh below the floor must be raised to it");
+        // Explicit zero still releases the allocation.
+        let granted = refresh_granted(&client, address, 0).await;
+        assert_eq!(granted, 0, "explicit zero must keep deleting the allocation");
+        refresh_expect_error(&client, address, 600).await;
+        // The RFC default (no LIFETIME attribute) stays at 600 above the floor.
+        let granted = allocate_requesting_lifetime(&client, address, None).await;
+        assert_eq!(granted, 600, "default lifetime must not be lowered by the floor");
+        unsafe { libc::kill(server.0.id() as i32, libc::SIGTERM); }
+        assert!(server.0.wait().unwrap().success());
+    }
+
+    /// A floor above the configured maximum must fail startup loudly instead
+    /// of silently clamping the operator's intent.
+    #[tokio::test]
+    async fn review_min_allocation_floor_above_max_refuses_startup() {
+        let env = write_config(57500, 57531);
+        let config = std::fs::read_to_string(&env.config_path).unwrap();
+        std::fs::write(&env.config_path, config.replacen(
+            "max_allocation_duration_secs = 600",
+            "max_allocation_duration_secs = 600\nmin_allocation_duration_secs = 700",
+            1,
+        )).unwrap();
+        let output = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::process::Command::new(env!("CARGO_BIN_EXE_miuturn"))
+                .env("CONFIG", &env.config_path)
+                .output(),
+        )
+        .await
+        .expect("miuturn did not exit on min>max configuration")
+        .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("min_allocation_duration_secs must not exceed max_allocation_duration_secs"),
+            "startup must name the offending fields: {stderr}"
+        );
+    }
+
 }
